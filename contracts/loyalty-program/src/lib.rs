@@ -567,9 +567,14 @@ impl LoyaltyProgram {
             points: account.points,
             lifetime: account.lifetime,
             tier,
-            to_next_tier: next - account.lifetime,
+            // Saturate at zero: legacy records can legitimately contain more
+            // lifetime points than the current tier threshold.
+            to_next_tier: next.saturating_sub(account.lifetime),
         }
     }
+
+    /// Returns the contract interface version used for upgrade coordination.
+    pub fn contract_version(_env: Env) -> u32 { 1 }
 
     /// Previews how many points a purchase would earn without writing state.
     pub fn quote(env: Env, merchant: Address, customer: Address, amount: i128) -> u64 {

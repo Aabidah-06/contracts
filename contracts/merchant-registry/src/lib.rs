@@ -151,6 +151,9 @@ pub struct MerchantRegistry;
 
 #[contractimpl]
 impl MerchantRegistry {
+    /// Returns the contract interface version used for upgrade coordination.
+    pub fn contract_version(_env: Env) -> u32 { 1 }
+
     /// Initializes the merchant registry.
     ///
     /// # Security
