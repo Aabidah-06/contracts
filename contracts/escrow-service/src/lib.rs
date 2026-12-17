@@ -45,6 +45,29 @@
 //! balance, which can be reduced by claims from other insured escrows. Sellers
 //! should consider this risk before authorizing an insured escrow.
 
+// StorageSchema
+// Key                              | Type            | TTL class  | Notes
+// ---------------------------------|-----------------|------------|------
+// Admin                            | Address         | instance   |
+// Paused                           | bool            | instance   |
+// Count                            | u64             | instance   | last escrow id
+// Registry                         | Address         | instance   | merchant registry
+// DefaultArbitrationWindow         | u64             | instance   | seconds
+// SchemaVersion                    | u32             | instance   | CURRENT_SCHEMA_VERSION
+// MinLockPeriod                    | u64             | instance   | seconds
+// Escrow(u64)                      | Escrow          | persistent |
+// Dispute(u64)                     | Dispute         | persistent |
+// Evidence(u64)                    | Vec<Evidence>   | persistent |
+// Insured(u64)                     | bool            | persistent |
+// InsurancePool(Address)           | i128            | persistent | per-asset reserve
+// MerchantEscrows(Address)         | Vec<u64>        | persistent |
+// MerchantArbitrationWindow(Address) | u64          | persistent | seconds
+// DisputeDeadlineLedger(u64)       | u32             | persistent |
+// LockUntil(u64)                   | u64             | persistent | timestamp
+//
+// TTL: instance ~30d, persistent ~90d (shared::extend_*).
+// Migration: bump CURRENT_SCHEMA_VERSION and run migrate; never reuse a DataKey variant.
+
 #![no_std]
 
 pub mod dispute;

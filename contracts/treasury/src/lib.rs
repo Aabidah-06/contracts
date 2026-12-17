@@ -18,6 +18,22 @@
 //! money leaves. Removing a signer cancels the open proposals that
 //! signer made, so a revoked key cannot leave queued actions behind.
 
+// StorageSchema
+// Key                      | Type              | TTL class  | Notes
+// -------------------------|-------------------|------------|------
+// Signers                  | Vec<Address>      | instance   | current signer set
+// Threshold                | u32               | instance   | approvals required (1..=signers.len())
+// Frozen                   | bool              | instance   | emergency brake
+// ProposalCount            | u64               | instance   | next id - 1
+// Vaults                   | Vec<Address>      | instance   | approved yield vaults (<= MAX_VAULTS)
+// Proposal(u64)            | Proposal          | persistent | open/executed/cancelled proposal record
+//
+// TTL: instance keys are bumped to ~30 days (`shared::INSTANCE_BUMP`);
+// persistent proposal records are bumped to ~90 days (`shared::PERSISTENT_BUMP`).
+// Migration: schema version is the contract interface `contract_version` (currently 1).
+// Adding or retyping a key requires a coordinated upgrade; never reuse a
+// `DataKey` variant index for a different type.
+
 #![no_std]
 
 use shared::{extend_instance, extend_persistent};
@@ -26,11 +42,23 @@ use soroban_sdk::{
     symbol_short, String, Symbol, Vec,
 };
 
+/// Maximum size of the signer set. Safe range: 1..=10.
+/// 1 turns the treasury into a single-key wallet (avoid in production);
+/// values above 10 inflate every proposal's approval bookkeeping and make
+/// coordination impractical. Validated in `initialize` / `AddSigner`.
 pub const MAX_SIGNERS: u32 = 10;
+/// Lifetime of an open proposal. Safe range: hours to weeks.
+/// Below ~1 day, signers may miss a live proposal; above ~30 days, a
+/// compromised key can queue work that stays "fresh" too long.
+/// Not admin-settable — changing it is a code change.
 pub const PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Maximum proposal memo length. Safe range: 1..=256 characters.
+/// Longer memos are rejected with `InvalidMemo` so proposal storage stays bounded.
 pub const MAX_MEMO_LEN: u32 = 256;
 /// Delay between a fund-moving proposal and its execution. One day gives
 /// signers time to react if a key is compromised.
+/// Safe range: 0 (dev only) to several days. 0 removes the freeze window;
+/// very long values stall treasury operations. Not admin-settable.
 pub const FUND_MOVEMENT_TIMELOCK_SECS: u64 = 24 * 60 * 60;
 
 #[contracterror]
@@ -81,7 +109,9 @@ pub enum Action {
     VaultWithdraw(Address, i128),
 }
 
-/// Most vaults approved at once.
+/// Most vaults approved at once. Safe range: 1..=5. 0 disables yield deposits;
+/// large values expand the vault allowlist attack surface. Validated in
+/// `ApproveVault`.
 pub const MAX_VAULTS: u32 = 5;
 
 /// The interface a yield vault must implement (ERC-4626 style). The
@@ -196,6 +226,13 @@ impl Treasury {
     /// Returns the contract interface version used for upgrade coordination.
     pub fn contract_version(_env: Env) -> u32 { 1 }
 
+    /// Bootstraps the signer set and threshold.
+    ///
+    /// `threshold` safe range: 1..=`signers.len()`. 0 is rejected
+    /// (`InvalidThreshold`) because it would let empty approvals execute;
+    /// a threshold of `signers.len()` is the most conservative (all must agree).
+    /// `signers` must be non-empty, at most [`MAX_SIGNERS`], and free of
+    /// duplicates (`InvalidSigners`).
     pub fn initialize(
         env: Env,
         signers: Vec<Address>,

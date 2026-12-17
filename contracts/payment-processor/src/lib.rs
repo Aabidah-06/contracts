@@ -37,6 +37,33 @@
 //! (`set_merchant_callback`), the settlement account (`refund`), the admin
 //! (config, pause, loyalty, governance) and council members (proposals).
 
+// StorageSchema
+// Key                         | Type                  | TTL class  | Notes
+// ----------------------------|-----------------------|------------|------
+// Config                      | Config                | instance   | fee, treasury, admin
+// AdminRoles                  | AdminRoles            | instance   |
+// PendingTreasuryChange       | PendingTreasuryChange | instance   |
+// PriceOracle                 | Address               | instance   |
+// PaymentCount                | u64                   | instance   |
+// NextPaymentId               | u64                   | instance   | monotonic nonce
+// MerchantPaymentCount(Address) | u64                 | instance   |
+// MerchantAnalytics(Address) | MerchantAnalytics     | instance   |
+// PaymentRate(Address)        | PaymentRate           | instance   |
+// EventIndex                  | u64                   | instance   |
+// Loyalty / Governance        | Address               | instance   |
+// ProposalCount               | u64                   | instance   |
+// MerchantCallback(Address)   | Address               | instance   |
+// ReentrancyLock              | bool                  | instance   |
+// Payment(u64)                | Payment               | persistent |
+// PaymentMetadata(u64)        | PaymentMetadata       | persistent |
+// Order(Address, String)      | u64                   | persistent | duplicate-pay guard
+// Proposal(u64)               | Proposal              | persistent |
+// Delegation(Address, Address)| Delegation            | persistent |
+// MerchantKyc(Address)        | KycStatus             | persistent |
+//
+// TTL: instance ~30d, persistent ~90d (shared::extend_*).
+// Migration: Config layout is fixed at initialize; changing it needs a new deploy or upgrade path.
+
 #![no_std]
 
 use shared::{
