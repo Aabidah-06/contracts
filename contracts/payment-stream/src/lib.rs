@@ -41,12 +41,16 @@ pub enum StreamError {
     NothingToWithdraw = 9,
     StreamEnded = 10,
     Overflow = 11,
+    NotPaused = 12,
+    AlreadyPaused = 13,
 }
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum StreamStatus {
     Active,
+    /// Accrual is frozen until `resume_stream`.
+    Paused,
     /// Fully withdrawn after `end`.
     Settled,
     Cancelled,
@@ -64,6 +68,10 @@ pub struct Stream {
     pub start: u64,
     pub end: u64,
     pub status: StreamStatus,
+    /// Timestamp when the current pause started; 0 if not paused.
+    pub paused_at: u64,
+    /// Ledger sequence when the current pause started; 0 if not paused.
+    pub paused_at_ledger: u32,
 }
 
 #[contracttype]
@@ -169,6 +177,8 @@ impl PaymentStream {
             start,
             end,
             status: StreamStatus::Active,
+            paused_at: 0,
+            paused_at_ledger: 0,
         };
         Self::save(&env, &stream);
         env.storage().instance().set(&DataKey::Count, &id);
@@ -189,7 +199,7 @@ impl PaymentStream {
     /// Recipient withdraws everything accrued so far. Returns the amount.
     pub fn withdraw(env: Env, id: u64) -> Result<i128, StreamError> {
         Self::require_not_paused(&env)?;
-        let mut stream = Self::active(&env, id)?;
+        let mut stream = Self::live(&env, id)?;
         stream.recipient.require_auth();
 
         let expired = env.ledger().timestamp() >= stream.end;
@@ -222,7 +232,7 @@ impl PaymentStream {
     /// while paused, because it only returns funds to their owners.
     pub fn cancel(env: Env, caller: Address, id: u64) -> Result<(i128, i128), StreamError> {
         caller.require_auth();
-        let mut stream = Self::active(&env, id)?;
+        let mut stream = Self::live(&env, id)?;
         if caller != stream.payer && caller != stream.recipient {
             return Err(StreamError::NotParty);
         }
@@ -252,6 +262,41 @@ impl PaymentStream {
         }
         .publish(&env);
         Ok((to_recipient, to_payer))
+    }
+
+    /// Freezes accrual. Only the stream creator (payer) may pause.
+    pub fn pause_stream(env: Env, id: u64) -> Result<(), StreamError> {
+        let mut stream = Self::load(&env, id)?;
+        stream.payer.require_auth();
+        match stream.status {
+            StreamStatus::Active => {}
+            StreamStatus::Paused => return Err(StreamError::AlreadyPaused),
+            _ => return Err(StreamError::StreamEnded),
+        }
+        stream.status = StreamStatus::Paused;
+        stream.paused_at = env.ledger().timestamp();
+        stream.paused_at_ledger = env.ledger().sequence();
+        Self::save(&env, &stream);
+        Ok(())
+    }
+
+    /// Resumes accrual, shifting `start`/`end` by the pause length so the
+    /// recipient earns the full deposit over the remaining active time.
+    pub fn resume_stream(env: Env, id: u64) -> Result<(), StreamError> {
+        let mut stream = Self::load(&env, id)?;
+        stream.payer.require_auth();
+        if stream.status != StreamStatus::Paused {
+            return Err(StreamError::NotPaused);
+        }
+        let now = env.ledger().timestamp();
+        let pause_secs = now.saturating_sub(stream.paused_at);
+        stream.start = stream.start.saturating_add(pause_secs);
+        stream.end = stream.end.saturating_add(pause_secs);
+        stream.status = StreamStatus::Active;
+        stream.paused_at = 0;
+        stream.paused_at_ledger = 0;
+        Self::save(&env, &stream);
+        Ok(())
     }
 
     // ---------------------------------------------------------------------
@@ -285,7 +330,10 @@ impl PaymentStream {
     /// How much the recipient could withdraw right now.
     pub fn available(env: Env, id: u64) -> Result<i128, StreamError> {
         let stream = Self::load(&env, id)?;
-        if stream.status != StreamStatus::Active {
+        if !matches!(
+            stream.status,
+            StreamStatus::Active | StreamStatus::Paused
+        ) {
             return Ok(0);
         }
         Self::available_now(&env, &stream)
@@ -317,7 +365,13 @@ impl PaymentStream {
     }
 
     fn available_now(env: &Env, stream: &Stream) -> Result<i128, StreamError> {
-        Ok(Self::streamed(stream, env.ledger().timestamp())? - stream.withdrawn)
+        // While paused, accrual is frozen at the pause timestamp.
+        let now = if stream.status == StreamStatus::Paused {
+            stream.paused_at
+        } else {
+            env.ledger().timestamp()
+        };
+        Ok(Self::streamed(stream, now)? - stream.withdrawn)
     }
 
     fn admin(env: &Env) -> Result<Address, StreamError> {
@@ -339,12 +393,12 @@ impl PaymentStream {
         Ok(())
     }
 
-    fn active(env: &Env, id: u64) -> Result<Stream, StreamError> {
+    fn live(env: &Env, id: u64) -> Result<Stream, StreamError> {
         let stream = Self::load(env, id)?;
-        if stream.status != StreamStatus::Active {
-            return Err(StreamError::StreamEnded);
+        match stream.status {
+            StreamStatus::Active | StreamStatus::Paused => Ok(stream),
+            _ => Err(StreamError::StreamEnded),
         }
-        Ok(stream)
     }
 
     fn load(env: &Env, id: u64) -> Result<Stream, StreamError> {
