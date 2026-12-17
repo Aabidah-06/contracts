@@ -20,7 +20,7 @@
 
 use shared::{extend_instance, extend_persistent, BPS_DENOMINATOR};
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, String, Vec,
 };
 
 /// Most payment processors allowed to accrue at once (e.g. old and new
@@ -48,6 +48,8 @@ pub enum LoyaltyError {
     TooManyProcessors = 11,
     ProcessorNotFound = 12,
     AccountFrozen = 13,
+    RewardNotFound = 14,
+    RewardUnavailable = 15,
 }
 
 #[contracttype]
@@ -111,6 +113,15 @@ pub struct AccountView {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reward {
+    pub id: u64,
+    pub name: String,
+    pub points_cost: u64,
+    pub available_quantity: u32,
+}
+
+#[contracttype]
 #[derive(Clone)]
 enum DataKey {
     Admin,
@@ -122,6 +133,8 @@ enum DataKey {
     Program(Address),
     Account(Address, Address),
     FrozenAccount(Address, Address),
+    RewardCount(Address),
+    Reward(Address, u64),
 }
 
 #[contractevent]
@@ -182,6 +195,18 @@ pub struct AccountFreezeChanged {
     #[topic]
     pub customer: Address,
     pub frozen: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RewardClaimed {
+    #[topic]
+    pub merchant: Address,
+    #[topic]
+    pub customer: Address,
+    pub reward_id: u64,
+    pub points_cost: u64,
+    pub remaining_quantity: u32,
 }
 
 /// Points earned for `amount` at `tier`: whole units times the program rate,
@@ -540,6 +565,136 @@ impl LoyaltyProgram {
         }
         .publish(&env);
         Ok(account.points)
+    }
+
+    // ---------------------------------------------------------------------
+    // Reward catalog
+    // ---------------------------------------------------------------------
+
+    pub fn add_reward(
+        env: Env,
+        merchant: Address,
+        name: String,
+        points_cost: u64,
+        available_quantity: u32,
+    ) -> Result<u64, LoyaltyError> {
+        merchant.require_auth();
+        Self::program(&env, &merchant)?;
+        if points_cost == 0 || available_quantity == 0 {
+            return Err(LoyaltyError::InvalidAmount);
+        }
+        let count_key = DataKey::RewardCount(merchant.clone());
+        let id: u64 = env
+            .storage()
+            .persistent()
+            .get(&count_key)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(LoyaltyError::Overflow)?;
+        let key = DataKey::Reward(merchant.clone(), id);
+        env.storage().persistent().set(
+            &key,
+            &Reward {
+                id,
+                name,
+                points_cost,
+                available_quantity,
+            },
+        );
+        extend_persistent(&env, &key);
+        env.storage().persistent().set(&count_key, &id);
+        extend_persistent(&env, &count_key);
+        Ok(id)
+    }
+
+    pub fn remove_reward(env: Env, merchant: Address, reward_id: u64) -> Result<(), LoyaltyError> {
+        merchant.require_auth();
+        Self::program(&env, &merchant)?;
+        let key = DataKey::Reward(merchant.clone(), reward_id);
+        if !env.storage().persistent().has(&key) {
+            return Err(LoyaltyError::RewardNotFound);
+        }
+        env.storage().persistent().remove(&key);
+        Ok(())
+    }
+
+    pub fn list_rewards(env: Env, merchant: Address) -> Vec<Reward> {
+        let count: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RewardCount(merchant.clone()))
+            .unwrap_or(0);
+        let mut rewards = Vec::new(&env);
+        for id in 1..=count {
+            let key = DataKey::Reward(merchant.clone(), id);
+            if let Some(reward) = env.storage().persistent().get::<_, Reward>(&key) {
+                extend_persistent(&env, &key);
+                rewards.push_back(reward);
+            }
+        }
+        rewards
+    }
+
+    pub fn redeem_reward(
+        env: Env,
+        merchant: Address,
+        customer: Address,
+        reward_id: u64,
+    ) -> Result<(), LoyaltyError> {
+        Self::require_not_paused(&env)?;
+        customer.require_auth();
+        merchant.require_auth();
+        Self::program(&env, &merchant)?;
+
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::FrozenAccount(
+                merchant.clone(),
+                customer.clone(),
+            ))
+            .unwrap_or(false)
+        {
+            return Err(LoyaltyError::AccountFrozen);
+        }
+
+        let key = DataKey::Reward(merchant.clone(), reward_id);
+        let mut reward: Reward = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(LoyaltyError::RewardNotFound)?;
+        if reward.available_quantity == 0 {
+            return Err(LoyaltyError::RewardUnavailable);
+        }
+
+        let account_key = DataKey::Account(merchant.clone(), customer.clone());
+        let mut account: Account = env
+            .storage()
+            .persistent()
+            .get(&account_key)
+            .ok_or(LoyaltyError::InsufficientPoints)?;
+        if account.points < reward.points_cost {
+            return Err(LoyaltyError::InsufficientPoints);
+        }
+        account.points -= reward.points_cost;
+        env.storage().persistent().set(&account_key, &account);
+        extend_persistent(&env, &account_key);
+
+        reward.available_quantity -= 1;
+        let remaining_quantity = reward.available_quantity;
+        env.storage().persistent().set(&key, &reward);
+        extend_persistent(&env, &key);
+
+        RewardClaimed {
+            merchant,
+            customer,
+            reward_id,
+            points_cost: reward.points_cost,
+            remaining_quantity,
+        }
+        .publish(&env);
+        Ok(())
     }
 
     // ---------------------------------------------------------------------

@@ -28,6 +28,15 @@
 //! counter, and every sale and refund also emits a `ComplianceRecord` for
 //! off-chain reporting tools.
 //!
+//! # Event schema for indexers
+//!
+//! Payment lifecycle events (`PaymentSettled`, `PaymentSplit`,
+//! `PaymentRefunded`) share the topic structure
+//! `["payment", status, merchant]` and carry `version: u32` so off-chain
+//! consumers can subscribe once and branch on `status` (`settled`, `split`,
+//! `refunded`). `version` is `EVENT_SCHEMA_VERSION`; bump it only for
+//! breaking field changes.
+//!
 //! # Authorization
 //!
 //! Every state-changing entry point calls `require_auth` on the account whose
@@ -61,6 +70,10 @@ pub const MAX_SPLITS: u32 = 20;
 pub const DEFAULT_MAX_PAYMENTS_PER_BLOCK: u32 = 20;
 pub const MAX_MAX_PAYMENTS_PER_BLOCK: u32 = 100;
 pub const MAX_METADATA_LEN: u32 = 256;
+
+/// Schema version carried on payment events so off-chain indexers can
+/// evolve without breaking existing consumers.
+pub const EVENT_SCHEMA_VERSION: u32 = 1;
 
 /// The subset of the merchant registry this contract calls.
 #[allow(dead_code)]
@@ -299,45 +312,58 @@ pub enum DataKey {
     ReentrancyLock,
 }
 
-#[contractevent]
+/// Standardized payment event schema for indexer/webhook integration.
+///
+/// Topic structure: `["payment", status, merchant]`
+/// where `status` is `settled`, `split`, or `refunded`.
+/// `version` is [`EVENT_SCHEMA_VERSION`].
+#[contractevent(topics = ["payment"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaymentSettled {
     #[topic]
-    pub merchant: Address,
+    pub status: Symbol,
     #[topic]
+    pub merchant: Address,
     pub payment_id: u64,
     pub payer: Address,
     pub asset: Address,
     pub amount: i128,
     pub fee: i128,
     pub order_ref: String,
+    pub version: u32,
 }
 
-#[contractevent]
+/// Split payment event. Topics: `["payment", "split", merchant]`.
+#[contractevent(topics = ["payment"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaymentSplit {
     #[topic]
-    pub merchant: Address,
+    pub status: Symbol,
     #[topic]
+    pub merchant: Address,
     pub payment_id: u64,
     pub asset: Address,
     pub total_amount: i128,
     pub fee: i128,
     pub contributors: u32,
     pub order_ref: String,
+    pub version: u32,
 }
 
-#[contractevent]
+/// Refund event. Topics: `["payment", "refunded", merchant]`.
+#[contractevent(topics = ["payment"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaymentRefunded {
     #[topic]
-    pub merchant: Address,
+    pub status: Symbol,
     #[topic]
+    pub merchant: Address,
     pub payment_id: u64,
     pub amount: i128,
     pub total_refunded: i128,
     pub reason: String,
     pub event_index: u64,
+    pub version: u32,
 }
 
 /// One record per money movement, with every field a compliance report
@@ -782,12 +808,14 @@ impl PaymentProcessor {
             }
             .publish(&env);
             PaymentRefunded {
-                merchant: payment.merchant,
+                status: symbol_short!("refunded"),
+                merchant: payment.merchant.clone(),
                 payment_id,
                 amount,
                 total_refunded: total,
-                reason,
+                reason: reason.clone(),
                 event_index: Self::next_event_index(&env),
+                version: EVENT_SCHEMA_VERSION,
             }
             ComplianceRecord {
                 kind: symbol_short!("refund"), merchant: payment.merchant.clone(), payment_id,
@@ -795,8 +823,14 @@ impl PaymentProcessor {
                 amount, fee: 0, order_ref: payment.order_ref.clone(), timestamp: env.ledger().timestamp(),
             }.publish(&env);
             PaymentRefunded {
-                merchant: payment.merchant, payment_id, amount, total_refunded: total, reason,
+                status: symbol_short!("refunded"),
+                merchant: payment.merchant,
+                payment_id,
+                amount,
+                total_refunded: total,
+                reason,
                 event_index: Self::next_event_index(&env),
+                version: EVENT_SCHEMA_VERSION,
             }.publish(&env);
             Ok(total)
         })
@@ -1803,8 +1837,15 @@ impl PaymentProcessor {
             timestamp: payment.created_at,
         }.publish(env);
         PaymentSettled {
-            merchant: merchant.clone(), payment_id: id, payer: payer.clone(), asset: asset.clone(), amount, fee,
-            order_ref, category, chain_id: env.ledger().network_id(),
+            status: symbol_short!("settled"),
+            merchant: merchant.clone(),
+            payment_id: id,
+            payer: payer.clone(),
+            asset: asset.clone(),
+            amount,
+            fee,
+            order_ref,
+            version: EVENT_SCHEMA_VERSION,
         }.publish(env);
         Self::invoke_merchant_callback(env, id, &merchant, payer, asset, amount);
         Ok(id)
