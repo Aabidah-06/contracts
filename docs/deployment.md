@@ -19,6 +19,30 @@ This runs [`scripts/deploy.sh`](../scripts/deploy.sh), which:
 Mainnet deploys need `CONFIRM_MAINNET=yes` and an identity you imported
 yourself with `stellar keys add`.
 
+### Raw Soroban / Stellar CLI deploy
+
+`make deploy` wraps the same calls you can run by hand with the
+`soroban contract deploy` (alias: `stellar contract deploy`) commands:
+
+```bash
+# Build
+stellar contract build
+
+# Deploy each wasm (testnet example)
+stellar contract deploy --wasm target/wasm32v1-none/release/treasury.wasm \
+  --source stellarpos-deployer --network testnet
+# ...repeat for payment_processor, merchant_registry, loyalty_program, escrow_service
+
+# Initialize in dependency order (admin = deployer for testnet only)
+T=$(jq -r .contracts.treasury deployments/testnet.json)
+stellar contract invoke --id $T --source stellarpos-deployer --network testnet -- \
+  initialize --signers "[\"$(stellar keys address stellarpos-deployer)\"]" --threshold 1
+```
+
+Network configuration lives in `~/.config/soroban/config.toml` (or
+`stellar network add testnet --rpc-url ... --network-passphrase ...`).
+
+
 ## 1b. Verify what is on-chain
 
 ```bash

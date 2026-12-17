@@ -16,6 +16,20 @@
 //! | Gold     | 5,000           | 1.25x           |
 //! | Platinum | 20,000          | 1.50x           |
 
+// StorageSchema
+// Key                         | Type                    | TTL class  | Notes
+// ----------------------------|-------------------------|------------|------
+// Admin                       | Address                 | instance   |
+// Processor                   | Address                 | instance   | legacy single processor
+// Processors                  | Vec<Address>            | instance   | allowlist
+// Paused                      | bool                    | instance   |
+// Program(Address)            | Program                 | persistent |
+// Account(Address, Address)   | Account                 | persistent | merchant, customer
+// FrozenAccount(Address, Address) | bool                | persistent | freeze flag
+//
+// TTL: instance ~30d, persistent ~90d (shared::extend_*).
+// Migration: new keys are backward-compatible; retypes need a coordinated upgrade.
+
 #![no_std]
 
 use shared::{extend_instance, extend_persistent, BPS_DENOMINATOR};

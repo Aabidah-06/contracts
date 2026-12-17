@@ -8,6 +8,18 @@
 //! (Suspended) -> `reinstate` (Active). Merchants manage their own settlement
 //! account and accepted-asset list; only the admin changes status.
 
+// StorageSchema
+// Key                 | Type        | TTL class  | Notes
+// --------------------|-------------|------------|------
+// Admin               | Address     | instance   |
+// Paused              | bool        | instance   |
+// MerchantCount       | u32         | instance   |
+// Merchant(Address)   | Merchant    | persistent | owner -> profile + status
+// EscrowService       | Address     | instance   | optional escrow hook
+//
+// TTL: instance ~30d, persistent ~90d (shared::extend_*).
+// Migration: reject/deregister remove Merchant keys and adjust MerchantCount.
+
 #![no_std]
 
 use shared::{extend_instance, extend_persistent};

@@ -15,6 +15,17 @@
 //! Integer division rounds toward the payer until `end`, when the full
 //! deposit becomes available, so no dust is ever stuck in the contract.
 
+// StorageSchema
+// Key            | Type    | TTL class  | Notes
+// ---------------|---------|------------|------
+// Admin          | Address | instance   |
+// Paused         | bool    | instance   |
+// Count          | u64     | instance   | last stream id
+// Stream(u64)    | Stream  | persistent |
+//
+// TTL: instance ~30d, persistent ~90d (shared::extend_*).
+// Migration: Stream records are per-id; add fields only with a version bump.
+
 #![no_std]
 
 use shared::{extend_instance, extend_persistent};
