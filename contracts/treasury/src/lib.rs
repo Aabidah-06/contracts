@@ -65,8 +65,13 @@ pub enum TreasuryError {
     TimelockNotElapsed = 18,
     InvalidMemo = 19,
     Overflow = 20,
+ fix/treasury-escrow-payment-docs-350-349-348-343
     /// A fund-moving proposal was executed after the ledger freshness window.
     StaleExecution = 21,
+
+    RecurringNotFound = 21,
+    InvalidFrequency = 22,
+ main
 }
 
 #[contracttype]
@@ -129,6 +134,20 @@ pub struct Proposal {
     pub requested_at_ledger: u32,
 }
 
+/// A scheduled payout executed on a fixed cadence by a keeper.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringWithdrawal {
+    pub id: u64,
+    pub token: Address,
+    pub to: Address,
+    pub amount: i128,
+    pub frequency_secs: u64,
+    pub last_executed: u64,
+    pub last_executed_ledger: u32,
+    pub active: bool,
+}
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
@@ -138,6 +157,8 @@ enum DataKey {
     ProposalCount,
     Proposal(u64),
     Vaults,
+    RecurringCount,
+    Recurring(u64),
 }
 
 #[contractevent]
@@ -487,6 +508,95 @@ impl Treasury {
         .publish(&env);
         AdminAction { action: symbol_short!("freeze"), actor: signer.clone(), proposal_id: 0 }.publish(&env);
         Ok(())
+    }
+
+    /// Registers a recurring payout. Any current signer may create one.
+    pub fn create_recurring_withdrawal(
+        env: Env,
+        creator: Address,
+        token: Address,
+        to: Address,
+        amount: i128,
+        frequency_secs: u64,
+    ) -> Result<u64, TreasuryError> {
+        creator.require_auth();
+        Self::require_signer(&env, &creator)?;
+        if Self::is_frozen(env.clone()) {
+            return Err(TreasuryError::Frozen);
+        }
+        if amount <= 0 {
+            return Err(TreasuryError::InvalidAmount);
+        }
+        if frequency_secs == 0 {
+            return Err(TreasuryError::InvalidFrequency);
+        }
+        let id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RecurringCount)
+            .unwrap_or(0)
+            + 1;
+        let now = env.ledger().timestamp();
+        let recurring = RecurringWithdrawal {
+            id,
+            token,
+            to,
+            amount,
+            frequency_secs,
+            last_executed: now,
+            last_executed_ledger: env.ledger().sequence(),
+            active: true,
+        };
+        let key = DataKey::Recurring(id);
+        env.storage().persistent().set(&key, &recurring);
+        extend_persistent(&env, &key);
+        env.storage().instance().set(&DataKey::RecurringCount, &id);
+        extend_instance(&env);
+        Ok(id)
+    }
+
+    /// Pays out every recurring withdrawal whose frequency has elapsed.
+    /// Callable by a keeper (anyone).
+    pub fn execute_due_withdrawals(env: Env) -> Result<u32, TreasuryError> {
+        if Self::is_frozen(env.clone()) {
+            return Err(TreasuryError::Frozen);
+        }
+        let count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RecurringCount)
+            .unwrap_or(0);
+        let now = env.ledger().timestamp();
+        let sequence = env.ledger().sequence();
+        let this = env.current_contract_address();
+        let mut executed = 0u32;
+        for id in 1..=count {
+            let key = DataKey::Recurring(id);
+            let Ok(mut recurring) = env
+                .storage()
+                .persistent()
+                .get::<_, RecurringWithdrawal>(&key)
+            else {
+                continue;
+            };
+            if !recurring.active {
+                continue;
+            }
+            if now < recurring.last_executed.saturating_add(recurring.frequency_secs) {
+                continue;
+            }
+            let token = token::Client::new(&env, &recurring.token);
+            if token.balance(&this) < recurring.amount {
+                continue;
+            }
+            token.transfer(&this, &recurring.to, &recurring.amount);
+            recurring.last_executed = now;
+            recurring.last_executed_ledger = sequence;
+            env.storage().persistent().set(&key, &recurring);
+            extend_persistent(&env, &key);
+            executed += 1;
+        }
+        Ok(executed)
     }
 
     // ---------------------------------------------------------------------

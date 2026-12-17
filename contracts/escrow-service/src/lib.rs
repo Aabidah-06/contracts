@@ -113,6 +113,7 @@ pub enum EscrowStatus {
     Released,
     Refunded,
     Resolved,
+    ExpiredRefunded,
 }
 
 #[contracttype]
@@ -534,6 +535,18 @@ impl EscrowService {
         escrow.seller.require_auth();
         let amount = escrow.remaining();
         Self::payout(&env, &mut escrow, 0, amount, EscrowStatus::Refunded);
+        Ok(())
+    }
+
+    /// Anyone can refund the remaining funds to the buyer once the escrow
+    /// deadline has passed.
+    pub fn claim_expired(env: Env, id: u64) -> Result<(), EscrowError> {
+        let mut escrow = Self::funded(&env, id)?;
+        if env.ledger().timestamp() <= escrow.expires_at {
+            return Err(EscrowError::DeadlineNotPassed);
+        }
+        let amount = escrow.remaining();
+        Self::payout(&env, &mut escrow, 0, amount, EscrowStatus::ExpiredRefunded);
         Ok(())
     }
 
