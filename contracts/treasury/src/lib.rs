@@ -193,6 +193,9 @@ pub struct Treasury;
 
 #[contractimpl]
 impl Treasury {
+    /// Returns the contract interface version used for upgrade coordination.
+    pub fn contract_version(_env: Env) -> u32 { 1 }
+
     pub fn initialize(
         env: Env,
         signers: Vec<Address>,

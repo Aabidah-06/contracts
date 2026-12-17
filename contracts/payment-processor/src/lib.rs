@@ -471,6 +471,9 @@ pub struct PaymentProcessor;
 
 #[contractimpl]
 impl PaymentProcessor {
+    /// Returns the contract interface version used for upgrade coordination.
+    pub fn contract_version(_env: Env) -> u32 { 1 }
+
     /// Initializes the payment processor.
     ///
     /// # Security
