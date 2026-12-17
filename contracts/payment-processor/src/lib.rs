@@ -1,5 +1,10 @@
 //! Payment processor.
 //!
+//! ## Token compatibility
+//! Uses `soroban_sdk::token::Client` and requires `transfer` and `balance`.
+//! Compatible with Stellar Asset Contracts (SAC). Assumes 7-decimal-style
+//! i128 amounts and that `balance` reflects post-`transfer` credits.
+//!
 //! Settles a point-of-sale payment in a single atomic transaction:
 //!
 //! 1. Checks the merchant is active in the merchant registry and accepts
@@ -130,6 +135,8 @@ pub enum PaymentError {
     Reentrancy = 23,
     InvalidRateLimit = 24,
     Unauthorized = 25,
+    /// A payment was submitted with a zero amount.
+    ZeroAmount = 26,
 }
 
 #[contracttype]
@@ -540,6 +547,9 @@ impl PaymentProcessor {
         amount: i128,
         order_ref: String,
     ) -> Result<u64, PaymentError> {
+        if amount <= 0 {
+            return Err(PaymentError::ZeroAmount);
+        }
         let category = String::from_str(&env, "payment");
         Self::pay_with_category(
             env,

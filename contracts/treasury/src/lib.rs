@@ -1,5 +1,10 @@
 //! Multi-signature treasury.
 //!
+//! ## Token compatibility
+//! Uses `soroban_sdk::token::Client` and requires `transfer` and `balance`.
+//! Compatible with Stellar Asset Contracts (SAC). Assumes 7-decimal-style
+//! i128 amounts and that `balance` reflects post-`transfer` credits.
+//!
 //! Receives protocol fees from the payment processor. Nothing leaves the
 //! treasury, and none of its rules change, without `threshold` distinct
 //! signers approving a proposal:
@@ -32,6 +37,8 @@ pub const MAX_MEMO_LEN: u32 = 256;
 /// Delay between a fund-moving proposal and its execution. One day gives
 /// signers time to react if a key is compromised.
 pub const FUND_MOVEMENT_TIMELOCK_SECS: u64 = 24 * 60 * 60;
+/// Max ledgers between a withdrawal request and its execution (~1 day).
+pub const MAX_EXECUTION_WINDOW: u32 = 17280;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -58,6 +65,8 @@ pub enum TreasuryError {
     TimelockNotElapsed = 18,
     InvalidMemo = 19,
     Overflow = 20,
+    /// A fund-moving proposal was executed after the ledger freshness window.
+    StaleExecution = 21,
 }
 
 #[contracttype]
@@ -117,6 +126,7 @@ pub struct Proposal {
     pub status: ProposalStatus,
     pub created_at: u64,
     pub expires_at: u64,
+    pub requested_at_ledger: u32,
 }
 
 #[contracttype]
@@ -265,6 +275,7 @@ impl Treasury {
             expires_at: now
                 .checked_add(PROPOSAL_TTL_SECS)
                 .ok_or(TreasuryError::Overflow)?,
+            requested_at_ledger: env.ledger().sequence(),
         };
         Self::save(&env, &proposal);
         env.storage().instance().set(&DataKey::ProposalCount, &id);
@@ -308,6 +319,14 @@ impl Treasury {
     /// signers. Anyone may submit the execution transaction.
     pub fn execute(env: Env, id: u64) -> Result<(), TreasuryError> {
         let mut proposal = Self::open_proposal(&env, id)?;
+        if env
+            .ledger()
+            .sequence()
+            .saturating_sub(proposal.requested_at_ledger)
+            > MAX_EXECUTION_WINDOW
+        {
+            return Err(TreasuryError::StaleExecution);
+        }
         let signers = Self::signers(&env)?;
         let valid = proposal
             .approvals
