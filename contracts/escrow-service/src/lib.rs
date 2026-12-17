@@ -1,5 +1,10 @@
 //! Escrow service.
 //!
+//! ## Token compatibility
+//! Uses `soroban_sdk::token::Client` and requires `transfer` and `balance`.
+//! Compatible with Stellar Asset Contracts (SAC). Assumes 7-decimal-style
+//! i128 amounts and that `balance` reflects post-`transfer` credits.
+//!
 //! Holds a buyer's payment for orders that are not fulfilled at the counter
 //! (deliveries, pre-orders, custom work) until the buyer confirms receipt.
 //!
