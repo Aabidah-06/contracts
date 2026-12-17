@@ -23,7 +23,7 @@
 use shared::{extend_instance, extend_persistent};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
-    String, Vec,
+    symbol_short, String, Symbol, Vec,
 };
 
 pub const MAX_SIGNERS: u32 = 10;
@@ -64,6 +64,9 @@ pub enum TreasuryError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
     Withdraw(Address, Address, i128),
+    /// Migration escape hatch, available while frozen and still requiring
+    /// the normal proposal approval threshold.
+    EmergencyWithdraw(Address, Address, i128),
     AddSigner(Address),
     RemoveSigner(Address),
     SetThreshold(u32),
@@ -170,6 +173,15 @@ pub struct TreasuryFrozen {
     pub frozen: bool,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAction {
+    #[topic]
+    pub action: Symbol,
+    pub actor: Address,
+    pub proposal_id: u64,
+}
+
 // Build metadata embedded in the wasm (SEP-0055), so anyone can trace a
 // deployed contract back to its source; see scripts/verify.sh.
 soroban_sdk::contractmeta!(key = "source_repo", val = "github:StellarPOS-App/contracts");
@@ -220,6 +232,7 @@ impl Treasury {
         }
         match &action {
             Action::Withdraw(_, _, amount)
+            | Action::EmergencyWithdraw(_, _, amount)
             | Action::VaultDeposit(_, _, amount)
             | Action::VaultWithdraw(_, amount)
                 if *amount <= 0 =>
@@ -260,6 +273,7 @@ impl Treasury {
             action,
         }
         .publish(&env);
+        AdminAction { action: symbol_short!("propose"), actor: proposal.proposer.clone(), proposal_id: id }.publish(&env);
         Ok(id)
     }
 
@@ -283,6 +297,7 @@ impl Treasury {
             approvals,
         }
         .publish(&env);
+        AdminAction { action: symbol_short!("approve"), actor: signer.clone(), proposal_id: id }.publish(&env);
         Ok(approvals)
     }
 
@@ -314,6 +329,13 @@ impl Treasury {
                 if frozen {
                     return Err(TreasuryError::Frozen);
                 }
+                let token = token::Client::new(&env, &token_id);
+                if token.balance(&env.current_contract_address()) < amount {
+                    return Err(TreasuryError::InsufficientBalance);
+                }
+                token.transfer(&env.current_contract_address(), &to, &amount);
+            }
+            Action::EmergencyWithdraw(token_id, to, amount) => {
                 let token = token::Client::new(&env, &token_id);
                 if token.balance(&env.current_contract_address()) < amount {
                     return Err(TreasuryError::InsufficientBalance);
@@ -413,6 +435,7 @@ impl Treasury {
             action: proposal.action,
         }
         .publish(&env);
+        AdminAction { action: symbol_short!("execute"), actor: env.current_contract_address(), proposal_id: id }.publish(&env);
         Ok(())
     }
 
@@ -425,6 +448,7 @@ impl Treasury {
         }
         proposal.status = ProposalStatus::Cancelled;
         Self::save(&env, &proposal);
+        AdminAction { action: symbol_short!("cancel"), actor: proposer, proposal_id: id }.publish(&env);
         Ok(())
     }
 
@@ -439,6 +463,7 @@ impl Treasury {
             frozen: true,
         }
         .publish(&env);
+        AdminAction { action: symbol_short!("freeze"), actor: signer.clone(), proposal_id: 0 }.publish(&env);
         Ok(())
     }
 

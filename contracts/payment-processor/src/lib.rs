@@ -60,6 +60,7 @@ pub const MAX_COUNCIL: u32 = 10;
 pub const MAX_SPLITS: u32 = 20;
 pub const DEFAULT_MAX_PAYMENTS_PER_BLOCK: u32 = 20;
 pub const MAX_MAX_PAYMENTS_PER_BLOCK: u32 = 100;
+pub const MAX_METADATA_LEN: u32 = 256;
 
 /// The subset of the merchant registry this contract calls.
 #[allow(dead_code)]
@@ -128,6 +129,7 @@ pub enum PaymentError {
     InvalidSplit = 22,
     Reentrancy = 23,
     InvalidRateLimit = 24,
+    Unauthorized = 25,
 }
 
 #[contracttype]
@@ -282,6 +284,7 @@ pub enum DataKey {
     PaymentRate(Address),
     EventIndex,
     Payment(u64),
+    PaymentMetadata(u64),
     Order(Address, String),
     Loyalty,
     Governance,
@@ -446,6 +449,15 @@ pub struct DelegationRevoked {
     pub delegator: Address,
     #[topic]
     pub delegatee: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentMetadataUpdated {
+    #[topic]
+    pub payment_id: u64,
+    pub merchant: Address,
+    pub metadata: String,
 }
 
 // Build metadata embedded in the wasm (SEP-0055), so anyone can trace a
@@ -1484,6 +1496,36 @@ impl PaymentProcessor {
             .get(&DataKey::Order(merchant, order_ref))
             .ok_or(PaymentError::PaymentNotFound)?;
         Self::load(&env, id)
+    }
+
+    /// Stores a bounded POS receipt/reference payload for an existing payment.
+    /// Only the merchant that received the payment may update it.
+    pub fn set_payment_metadata(
+        env: Env,
+        merchant: Address,
+        payment_id: u64,
+        metadata: String,
+    ) -> Result<(), PaymentError> {
+        merchant.require_auth();
+        let payment = Self::load(&env, payment_id)?;
+        if payment.merchant != merchant {
+            return Err(PaymentError::Unauthorized);
+        }
+        if metadata.len() > MAX_METADATA_LEN {
+            return Err(PaymentError::InvalidOrderRef);
+        }
+        let key = DataKey::PaymentMetadata(payment_id);
+        env.storage().persistent().set(&key, &metadata);
+        extend_persistent(&env, &key);
+        PaymentMetadataUpdated { payment_id, merchant, metadata }.publish(&env);
+        Ok(())
+    }
+
+    pub fn payment_metadata(env: Env, payment_id: u64) -> Option<String> {
+        let key = DataKey::PaymentMetadata(payment_id);
+        let value = env.storage().persistent().get(&key);
+        if value.is_some() { extend_persistent(&env, &key); }
+        value
     }
 
     /// Number of active (non-fully-refunded) payments.
