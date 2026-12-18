@@ -223,6 +223,17 @@ pub struct RewardClaimed {
     pub remaining_quantity: u32,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PointsTransferred {
+    #[topic]
+    pub merchant: Address,
+    #[topic]
+    pub from: Address,
+    pub to: Address,
+    pub points: u64,
+}
+
 /// Points earned for `amount` at `tier`: whole units times the program rate,
 /// boosted by the tier multiplier. `None` on overflow.
 fn points_for(program: &Program, tier: Tier, amount: i128) -> Option<u64> {
@@ -504,10 +515,7 @@ impl LoyaltyProgram {
         if env
             .storage()
             .persistent()
-            .get::<_, bool>(&DataKey::FrozenAccount(
-                merchant.clone(),
-                customer.clone(),
-            ))
+            .get::<_, bool>(&DataKey::FrozenAccount(merchant.clone(), customer.clone()))
             .unwrap_or(false)
         {
             return Err(LoyaltyError::AccountFrozen);
@@ -581,6 +589,60 @@ impl LoyaltyProgram {
         Ok(account.points)
     }
 
+    /// Transfers spendable points from `from` to `to` within `merchant`'s
+    /// program. Both the sender and merchant authorize the transfer; `to`'s
+    /// lifetime tier points are untouched so tiers cannot be farmed or transferred.
+    pub fn transfer_points(
+        env: Env,
+        merchant: Address,
+        from: Address,
+        to: Address,
+        amount: u64,
+    ) -> Result<u64, LoyaltyError> {
+        Self::require_not_paused(&env)?;
+        from.require_auth();
+        merchant.require_auth();
+        if amount == 0 || from == to {
+            return Err(LoyaltyError::InvalidAmount);
+        }
+        Self::program(&env, &merchant)?;
+
+        if Self::is_frozen(&env, &merchant, &from) || Self::is_frozen(&env, &merchant, &to) {
+            return Err(LoyaltyError::AccountFrozen);
+        }
+
+        let from_key = DataKey::Account(merchant.clone(), from.clone());
+        let mut from_account: Account = env
+            .storage()
+            .persistent()
+            .get(&from_key)
+            .ok_or(LoyaltyError::InsufficientPoints)?;
+        if from_account.points < amount {
+            return Err(LoyaltyError::InsufficientPoints);
+        }
+        from_account.points -= amount;
+        env.storage().persistent().set(&from_key, &from_account);
+        extend_persistent(&env, &from_key);
+
+        let to_key = DataKey::Account(merchant.clone(), to.clone());
+        let mut to_account: Account = env.storage().persistent().get(&to_key).unwrap_or_default();
+        to_account.points = to_account
+            .points
+            .checked_add(amount)
+            .ok_or(LoyaltyError::Overflow)?;
+        env.storage().persistent().set(&to_key, &to_account);
+        extend_persistent(&env, &to_key);
+
+        PointsTransferred {
+            merchant,
+            from,
+            to,
+            points: amount,
+        }
+        .publish(&env);
+        Ok(from_account.points)
+    }
+
     // ---------------------------------------------------------------------
     // Reward catalog
     // ---------------------------------------------------------------------
@@ -601,7 +663,7 @@ impl LoyaltyProgram {
         let id: u64 = env
             .storage()
             .persistent()
-            .get(&count_key)
+            .get::<_, u64>(&count_key)
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(LoyaltyError::Overflow)?;
@@ -663,10 +725,7 @@ impl LoyaltyProgram {
         if env
             .storage()
             .persistent()
-            .get::<_, bool>(&DataKey::FrozenAccount(
-                merchant.clone(),
-                customer.clone(),
-            ))
+            .get::<_, bool>(&DataKey::FrozenAccount(merchant.clone(), customer.clone()))
             .unwrap_or(false)
         {
             return Err(LoyaltyError::AccountFrozen);
@@ -743,7 +802,9 @@ impl LoyaltyProgram {
     }
 
     /// Returns the contract interface version used for upgrade coordination.
-    pub fn contract_version(_env: Env) -> u32 { 1 }
+    pub fn contract_version(_env: Env) -> u32 {
+        1
+    }
 
     /// Previews how many points a purchase would earn without writing state.
     pub fn quote(env: Env, merchant: Address, customer: Address, amount: i128) -> u64 {
@@ -758,6 +819,13 @@ impl LoyaltyProgram {
     // ---------------------------------------------------------------------
     // Internals
     // ---------------------------------------------------------------------
+
+    fn is_frozen(env: &Env, merchant: &Address, customer: &Address) -> bool {
+        env.storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::FrozenAccount(merchant.clone(), customer.clone()))
+            .unwrap_or(false)
+    }
 
     fn admin(env: &Env) -> Result<Address, LoyaltyError> {
         env.storage()

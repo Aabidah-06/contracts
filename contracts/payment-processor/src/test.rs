@@ -247,6 +247,27 @@ fn input_validation() {
     );
 }
 
+#[test]
+fn expired_token_allowance_is_rejected() {
+    let s = setup(100);
+    let spender = s.pp.address.clone();
+    let seq = s.env.ledger().sequence();
+
+    // Grant short-lived allowance expiring 5 ledgers from now.
+    s.token
+        .approve(&s.payer, &spender, &(50 * UNIT), &(seq + 5));
+    assert_eq!(s.token.allowance(&s.payer, &spender), 50 * UNIT);
+
+    // Advance ledger sequence past expiry and verify allowance expires.
+    s.env.ledger().with_mut(|l| l.sequence_number = seq + 6);
+    assert_eq!(s.token.allowance(&s.payer, &spender), 0);
+    assert!(s
+        .token
+        .try_transfer_from(&spender, &s.payer, &s.settlement, &(10 * UNIT))
+        .is_err());
+    assert_eq!(s.token.balance(&s.settlement), 0);
+}
+
 fn line(merchant: &Address, amount: i128, order_ref: String) -> BatchLine {
     BatchLine {
         merchant: merchant.clone(),
@@ -619,6 +640,8 @@ fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     assert!(!s
         .env
         .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
+ fix/edevlopa-escrow-allowance-loyalty-merchant
+
  fix/emdevelopa-escrow-stream-processor
 }
 
@@ -668,5 +691,6 @@ mod fee_invariants {
         }
     }
 
+ main
  main
 }
