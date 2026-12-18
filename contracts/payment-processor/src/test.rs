@@ -299,6 +299,56 @@ fn payment_ids_are_hashed_not_sequential() {
 }
 
 #[test]
+fn auth_frame_rejects_unauthenticated_fee_update_and_allows_admin() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    let registry_id = env.register(MerchantRegistry, ());
+    let treasury = Address::generate(&env);
+    let pp_id = env.register(PaymentProcessor, ());
+    let pp = PaymentProcessorClient::new(&env, &pp_id);
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "initialize",
+            args: (admin.clone(), registry_id.clone(), treasury.clone(), 100u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    pp.initialize(&admin, &registry_id, &treasury, &100);
+
+    env.mock_auths(&[MockAuth {
+        address: &outsider,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "set_fee_bps",
+            args: (200u32,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(pp.try_set_fee_bps(&200).is_err());
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "set_fee_bps",
+            args: (200u32,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    pp.set_fee_bps(&200);
+    assert_eq!(pp.get_config().fee_bps, 200);
+}
+
+#[test]
 fn every_sale_and_refund_emits_a_compliance_record() {
     let s = setup(250);
     let id = s.pp.pay(
@@ -472,14 +522,17 @@ fn batch_size_limits_and_pause() {
     );
 }
 
-
 #[contract]
 struct TestPriceOracle;
 
 #[contractimpl]
 impl TestPriceOracle {
-    pub fn normalize(_env: Env, _asset: Address, amount: i128) -> i128 { amount * 2 }
-    pub fn denormalize(_env: Env, _asset: Address, amount: i128) -> i128 { amount / 2 }
+    pub fn normalize(_env: Env, _asset: Address, amount: i128) -> i128 {
+        amount * 2
+    }
+    pub fn denormalize(_env: Env, _asset: Address, amount: i128) -> i128 {
+        amount / 2
+    }
 }
 
 #[test]
@@ -497,10 +550,23 @@ fn batch_total_overflow_is_rejected_before_settlement() {
     let s = setup(0);
     let lines = vec![
         &s.env,
-        BatchLine { merchant: s.merchant.clone(), amount: i128::MAX, order_ref: order(&s.env, "OVERFLOW-1"), category: order(&s.env, "batch") },
-        BatchLine { merchant: s.merchant.clone(), amount: 1, order_ref: order(&s.env, "OVERFLOW-2"), category: order(&s.env, "batch") },
+        BatchLine {
+            merchant: s.merchant.clone(),
+            amount: i128::MAX,
+            order_ref: order(&s.env, "OVERFLOW-1"),
+            category: order(&s.env, "batch"),
+        },
+        BatchLine {
+            merchant: s.merchant.clone(),
+            amount: 1,
+            order_ref: order(&s.env, "OVERFLOW-2"),
+            category: order(&s.env, "batch"),
+        },
     ];
-    assert_eq!(s.pp.try_pay_batch(&s.payer, &s.asset, &lines), Err(Ok(PaymentError::Overflow)));
+    assert_eq!(
+        s.pp.try_pay_batch(&s.payer, &s.asset, &lines),
+        Err(Ok(PaymentError::Overflow))
+    );
 }
 
 #[test]
@@ -510,13 +576,20 @@ fn treasury_redirect_is_delayed_for_seven_days() {
     let now = s.env.ledger().timestamp();
     s.pp.set_treasury(&next);
     assert_eq!(s.pp.get_config().treasury, s.treasury);
-    assert_eq!(s.pp.get_pending_treasury_change().unwrap().execute_after, now + TREASURY_CHANGE_DELAY);
-    assert_eq!(s.pp.try_execute_treasury_change(), Err(Ok(PaymentError::TreasuryChangeNotReady)));
-    s.env.ledger().with_mut(|l| l.timestamp = now + TREASURY_CHANGE_DELAY);
+    assert_eq!(
+        s.pp.get_pending_treasury_change().unwrap().execute_after,
+        now + TREASURY_CHANGE_DELAY
+    );
+    assert_eq!(
+        s.pp.try_execute_treasury_change(),
+        Err(Ok(PaymentError::TreasuryChangeNotReady))
+    );
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp = now + TREASURY_CHANGE_DELAY);
     s.pp.execute_treasury_change();
     assert_eq!(s.pp.get_config().treasury, next);
 }
-
 
 #[test]
 fn admin_roles_default_to_legacy_admin_and_can_be_separated() {
@@ -535,16 +608,15 @@ fn admin_roles_default_to_legacy_admin_and_can_be_separated() {
     assert_eq!(roles.upgrade_admin, upgrade_admin);
 }
 
-
 #[test]
 fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     let s = setup(250);
     let key = DataKey::MerchantPaymentCount(s.merchant.clone());
-    assert!(!s.env.as_contract(&s.pp.address, || {
-        s.env.storage().persistent().has(&key)
-    }));
+    assert!(!s
+        .env
+        .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
     assert_eq!(s.pp.merchant_payment_count(&s.merchant), 0);
-    assert!(!s.env.as_contract(&s.pp.address, || {
-        s.env.storage().persistent().has(&key)
-    }));
+    assert!(!s
+        .env
+        .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
 }
