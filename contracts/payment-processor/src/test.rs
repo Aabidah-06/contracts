@@ -181,6 +181,68 @@ fn inactive_merchant_or_unlisted_asset_is_rejected() {
 }
 
 #[test]
+fn pay_with_memo_stores_memo_emits_event_and_queries_receipts() {
+    use soroban_sdk::Bytes;
+
+    let s = setup(100);
+    let memo = Bytes::from_slice(&s.env, b"POS-RCPT-2026-0001");
+    let too_long = Bytes::from_slice(&s.env, &[b'm'; MAX_MEMO_LEN as usize + 1]);
+
+    assert_eq!(
+        s.pp.try_pay_with_memo(
+            &s.payer,
+            &s.merchant,
+            &s.asset,
+            &(10 * UNIT),
+            &order(&s.env, "M-BAD"),
+            &Some(too_long),
+        ),
+        Err(Ok(PaymentError::InvalidMemo))
+    );
+
+    let id1 = s.pp.pay_with_memo(
+        &s.payer,
+        &s.merchant,
+        &s.asset,
+        &(10 * UNIT),
+        &order(&s.env, "M-1"),
+        &Some(memo.clone()),
+    );
+    let settled_event = PaymentSettled {
+        status: symbol_short!("settled"),
+        merchant: s.merchant.clone(),
+        payment_id: id1,
+        payer: s.payer.clone(),
+        asset: s.asset.clone(),
+        amount: 10 * UNIT,
+        fee: UNIT / 10,
+        order_ref: order(&s.env, "M-1"),
+        memo: Some(memo.clone()),
+        version: EVENT_SCHEMA_VERSION,
+    };
+    let emitted = s.env.events().all().filter_by_contract(&s.pp.address);
+    assert!(emitted
+        .events()
+        .contains(&settled_event.to_xdr(&s.env, &s.pp.address)));
+
+    let payment = s.pp.get_payment(&id1);
+    assert_eq!(payment.memo, Some(memo.clone()));
+
+    let id2 = s.pp.pay_with_memo(
+        &s.payer,
+        &s.merchant,
+        &s.asset,
+        &(20 * UNIT),
+        &order(&s.env, "M-2"),
+        &Some(memo.clone()),
+    );
+    let matched = s.pp.payments_by_memo(&memo);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched.get(0).unwrap().id, id1);
+    assert_eq!(matched.get(1).unwrap().id, id2);
+}
+
+#[test]
 fn partial_then_full_refund() {
     let s = setup(0);
     let id = s.pp.pay(
@@ -281,6 +343,27 @@ fn input_validation() {
     );
 }
 
+#[test]
+fn expired_token_allowance_is_rejected() {
+    let s = setup(100);
+    let spender = s.pp.address.clone();
+    let seq = s.env.ledger().sequence();
+
+    // Grant short-lived allowance expiring 5 ledgers from now.
+    s.token
+        .approve(&s.payer, &spender, &(50 * UNIT), &(seq + 5));
+    assert_eq!(s.token.allowance(&s.payer, &spender), 50 * UNIT);
+
+    // Advance ledger sequence past expiry and verify allowance expires.
+    s.env.ledger().with_mut(|l| l.sequence_number = seq + 6);
+    assert_eq!(s.token.allowance(&s.payer, &spender), 0);
+    assert!(s
+        .token
+        .try_transfer_from(&spender, &s.payer, &s.settlement, &(10 * UNIT))
+        .is_err());
+    assert_eq!(s.token.balance(&s.settlement), 0);
+}
+
 fn line(merchant: &Address, amount: i128, order_ref: String) -> BatchLine {
     BatchLine {
         merchant: merchant.clone(),
@@ -333,6 +416,56 @@ fn payment_ids_are_hashed_not_sequential() {
 }
 
 #[test]
+fn auth_frame_rejects_unauthenticated_fee_update_and_allows_admin() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    let registry_id = env.register(MerchantRegistry, ());
+    let treasury = Address::generate(&env);
+    let pp_id = env.register(PaymentProcessor, ());
+    let pp = PaymentProcessorClient::new(&env, &pp_id);
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "initialize",
+            args: (admin.clone(), registry_id.clone(), treasury.clone(), 100u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    pp.initialize(&admin, &registry_id, &treasury, &100);
+
+    env.mock_auths(&[MockAuth {
+        address: &outsider,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "set_fee_bps",
+            args: (200u32,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(pp.try_set_fee_bps(&200).is_err());
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "set_fee_bps",
+            args: (200u32,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    pp.set_fee_bps(&200);
+    assert_eq!(pp.get_config().fee_bps, 200);
+}
+
+#[test]
 fn every_sale_and_refund_emits_a_compliance_record() {
     let s = setup(250);
     let id = s.pp.pay(
@@ -367,6 +500,20 @@ fn every_sale_and_refund_emits_a_compliance_record() {
     assert!(emitted
         .events()
         .contains(&record.to_xdr(&s.env, &s.pp.address)));
+    let refund_event = PaymentRefunded {
+        status: symbol_short!("refunded"),
+        merchant: s.merchant.clone(),
+        original_payment_id: id,
+        payment_id: id,
+        amount: 10 * UNIT,
+        total_refunded: 10 * UNIT,
+        reason: String::from_str(&s.env, "returned"),
+        event_index: 1,
+        version: EVENT_SCHEMA_VERSION,
+    };
+    assert!(emitted
+        .events()
+        .contains(&refund_event.to_xdr(&s.env, &s.pp.address)));
 }
 
 /// A token whose `transfer` reports success but moves nothing.
@@ -448,6 +595,7 @@ fn batch_is_all_or_nothing() {
             &s.env,
             line(&s.merchant, 10 * UNIT, order(&s.env, "OK-1")),
             line(&stranger, 5 * UNIT, order(&s.env, "BAD-1")),
+            line(&s.merchant, 15 * UNIT, order(&s.env, "NEVER-3")),
         ],
     );
     assert_eq!(res, Err(Ok(PaymentError::MerchantNotAccepting)));
@@ -456,6 +604,10 @@ fn batch_is_all_or_nothing() {
     assert_eq!(s.pp.payment_count(), 0);
     assert_eq!(
         s.pp.try_payment_for_order(&s.merchant, &order(&s.env, "OK-1")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+    assert_eq!(
+        s.pp.try_payment_for_order(&s.merchant, &order(&s.env, "NEVER-3")),
         Err(Ok(PaymentError::PaymentNotFound))
     );
 }
@@ -603,4 +755,63 @@ fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     assert!(!s
         .env
         .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
+ fix/emwulrd-processor-treasury-loyalty-stream-tests
+
+ fix/meloball9993-star-integration-loyalty-memo-escrow
+
+ fix/edevlopa-escrow-allowance-loyalty-merchant
+
+ fix/emdevelopa-escrow-stream-processor
+}
+
+mod fee_invariants {
+    use super::*;
+    use proptest::prelude::*;
+    use shared::{bps_of, split_fee, BPS_DENOMINATOR};
+
+    proptest! {
+        #[test]
+        fn fee_and_payout_preserve_amount_and_bounds(
+            amount in 1i128..=(i128::MAX / (BPS_DENOMINATOR as i128)),
+            bps in 0u32..=MAX_FEE_BPS,
+        ) {
+            let fee = bps_of(amount, bps).expect("fee within valid bounds");
+            let (split_f, payout) = split_fee(amount, bps).expect("split within valid bounds");
+            prop_assert_eq!(fee, split_f);
+            prop_assert_eq!(fee + payout, amount);
+            prop_assert!(fee >= 0);
+            prop_assert!(fee <= amount);
+        }
+
+        #[test]
+        fn negative_or_zero_amounts_never_yield_negative_fee(
+            amount in -1_000_000_000i128..=0i128,
+            bps in 0u32..=BPS_DENOMINATOR,
+        ) {
+            let (fee, payout) = split_fee(amount, bps).expect("non-positive amounts clamp cleanly");
+            prop_assert_eq!(fee, 0);
+            prop_assert_eq!(fee + payout, amount);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn contract_quote_satisfies_fee_invariants(
+            amount in 1i128..=1_000_000_000_000i128,
+            fee_bps in 0u32..=MAX_FEE_BPS,
+        ) {
+            let s = setup(fee_bps);
+            let (fee, payout) = s.pp.quote(&amount);
+            prop_assert_eq!(fee + payout, amount);
+            prop_assert!(fee >= 0);
+            prop_assert!(fee <= amount);
+        }
+    }
+
+ main
+ main
+ main
+ main
 }

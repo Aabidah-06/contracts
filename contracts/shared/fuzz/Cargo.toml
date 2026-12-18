@@ -1,0 +1,22 @@
+[package]
+name = "shared-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+shared = { path = ".." }
+
+[[bin]]
+name = "bps_of"
+path = "fuzz_targets/bps_of.rs"
+test = false
+doc = false
+bench = false

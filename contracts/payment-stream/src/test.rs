@@ -162,6 +162,55 @@ fn future_start_accrues_nothing_until_it_begins() {
 }
 
 #[test]
+fn claim_at_start_returns_zero() {
+    let s = setup();
+    let start = T0 + MIN_DURATION;
+    let end = start + 1_000;
+    let id =
+        s.c.create(&s.payer, &s.recipient, &s.asset, &1_000, &start, &end);
+
+    at(&s, start);
+    assert_eq!(s.c.available(&id), 0);
+    assert_eq!(
+        s.c.try_withdraw(&id),
+        Err(Ok(StreamError::NothingToWithdraw))
+    );
+    assert_eq!(s.token.balance(&s.recipient), 0);
+}
+
+#[test]
+fn claim_at_end_returns_total() {
+    let s = setup();
+    let start = T0 + MIN_DURATION;
+    let end = start + 1_000;
+    let id =
+        s.c.create(&s.payer, &s.recipient, &s.asset, &1_000, &start, &end);
+
+    at(&s, end);
+    assert_eq!(s.c.available(&id), 1_000);
+    let claimed = s.c.withdraw(&id);
+    assert_eq!(claimed, 1_000);
+    assert_eq!(s.token.balance(&s.recipient), 1_000);
+    assert_eq!(s.c.get_stream(&id).status, StreamStatus::Settled);
+}
+
+#[test]
+fn claim_past_end_returns_total() {
+    let s = setup();
+    let start = T0 + MIN_DURATION;
+    let end = start + 1_000;
+    let id =
+        s.c.create(&s.payer, &s.recipient, &s.asset, &1_000, &start, &end);
+
+    at(&s, end + 1);
+    assert_eq!(s.c.available(&id), 1_000);
+    let claimed = s.c.withdraw(&id);
+    assert_eq!(claimed, 1_000);
+    assert_eq!(s.token.balance(&s.recipient), 1_000);
+    assert_eq!(s.c.get_stream(&id).status, StreamStatus::Settled);
+}
+
+#[test]
 fn creation_validation() {
     let s = setup();
     let c = &s.c;
@@ -325,6 +374,65 @@ fn admin_can_be_transferred() {
 }
 
 #[test]
+fn auth_frame_enforces_both_admin_and_new_admin_signatures() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let id = env.register(PaymentStream, ());
+    let client = PaymentStreamClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "initialize",
+            args: (admin.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.initialize(&admin);
+
+    // Providing only `admin` auth without `new_admin` fails.
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "transfer_admin",
+            args: (new_admin.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_transfer_admin(&new_admin).is_err());
+
+    env.mock_auths(&[
+        MockAuth {
+            address: &admin,
+            invoke: &MockAuthInvoke {
+                contract: &id,
+                fn_name: "transfer_admin",
+                args: (new_admin.clone(),).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+        MockAuth {
+            address: &new_admin,
+            invoke: &MockAuthInvoke {
+                contract: &id,
+                fn_name: "transfer_admin",
+                args: (new_admin.clone(),).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+    ]);
+    client.transfer_admin(&new_admin);
+}
+
+#[test]
 fn pause_blocks_new_streams_and_withdrawals_but_not_cancel() {
     let s = setup();
     let id = open(&s);
@@ -357,6 +465,8 @@ fn streamed_never_overflows_silently() {
         start: 0,
         end: 100,
         status: StreamStatus::Active,
+        paused_at: 0,
+        paused_at_ledger: 0,
     };
     assert_eq!(
         PaymentStream::streamed(&stream, 50),
