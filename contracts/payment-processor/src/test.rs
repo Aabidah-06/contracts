@@ -404,6 +404,20 @@ fn every_sale_and_refund_emits_a_compliance_record() {
     assert!(emitted
         .events()
         .contains(&record.to_xdr(&s.env, &s.pp.address)));
+    let refund_event = PaymentRefunded {
+        status: symbol_short!("refunded"),
+        merchant: s.merchant.clone(),
+        original_payment_id: id,
+        payment_id: id,
+        amount: 10 * UNIT,
+        total_refunded: 10 * UNIT,
+        reason: String::from_str(&s.env, "returned"),
+        event_index: 1,
+        version: EVENT_SCHEMA_VERSION,
+    };
+    assert!(emitted
+        .events()
+        .contains(&refund_event.to_xdr(&s.env, &s.pp.address)));
 }
 
 /// A token whose `transfer` reports success but moves nothing.
@@ -485,6 +499,7 @@ fn batch_is_all_or_nothing() {
             &s.env,
             line(&s.merchant, 10 * UNIT, order(&s.env, "OK-1")),
             line(&stranger, 5 * UNIT, order(&s.env, "BAD-1")),
+            line(&s.merchant, 15 * UNIT, order(&s.env, "NEVER-3")),
         ],
     );
     assert_eq!(res, Err(Ok(PaymentError::MerchantNotAccepting)));
@@ -493,6 +508,10 @@ fn batch_is_all_or_nothing() {
     assert_eq!(s.pp.payment_count(), 0);
     assert_eq!(
         s.pp.try_payment_for_order(&s.merchant, &order(&s.env, "OK-1")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+    assert_eq!(
+        s.pp.try_payment_for_order(&s.merchant, &order(&s.env, "NEVER-3")),
         Err(Ok(PaymentError::PaymentNotFound))
     );
 }

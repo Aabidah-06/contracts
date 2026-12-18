@@ -32,7 +32,7 @@
 
 #![no_std]
 
-use shared::{extend_instance, extend_persistent, BPS_DENOMINATOR};
+use shared::{bps_of, extend_instance, extend_persistent, BPS_DENOMINATOR};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, String, Vec,
 };
@@ -239,7 +239,9 @@ pub struct PointsTransferred {
 fn points_for(program: &Program, tier: Tier, amount: i128) -> Option<u64> {
     let unit = 10i128.checked_pow(program.decimals)?;
     let base = amount.checked_mul(program.points_per_unit as i128)? / unit;
-    let boosted = base.checked_mul(tier.multiplier_bps() as i128)? / BPS_DENOMINATOR as i128;
+    let bonus_bps = tier.multiplier_bps().checked_sub(BPS_DENOMINATOR)?;
+    let bonus = bps_of(base, bonus_bps)?;
+    let boosted = base.checked_add(bonus)?;
     u64::try_from(boosted).ok()
 }
 

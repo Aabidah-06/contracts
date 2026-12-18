@@ -115,6 +115,57 @@ fn arbiter_splits_funds() {
 }
 
 #[test]
+fn multi_round_dispute_resolution_keeps_evidence_across_rounds() {
+    let w = world();
+    let started_at = w.env.ledger().timestamp();
+    let buyer_opening = hash(&w.env, 1);
+    w.escrow.raise_dispute(
+        &w.buyer,
+        &w.id,
+        &DisputeReason::Defective,
+        &Some(buyer_opening.clone()),
+    );
+
+    advance(&w, 12 * 60 * 60);
+    let seller_response = hash(&w.env, 2);
+    w.escrow
+        .submit_evidence(&w.seller, &w.id, &seller_response);
+
+    advance(&w, 12 * 60 * 60);
+    let buyer_reply = hash(&w.env, 3);
+    w.escrow.submit_evidence(&w.buyer, &w.id, &buyer_reply);
+
+    advance(&w, 12 * 60 * 60);
+    let seller_rebuttal = hash(&w.env, 4);
+    w.escrow
+        .submit_evidence(&w.seller, &w.id, &seller_rebuttal);
+
+    let evidence = w.escrow.get_evidence(&w.id);
+    assert_eq!(evidence.len(), 4);
+    let first = evidence.get(0).unwrap();
+    assert_eq!(first.party, w.buyer);
+    assert_eq!(first.hash, buyer_opening);
+    assert_eq!(first.submitted_at, started_at);
+    let second = evidence.get(1).unwrap();
+    assert_eq!(second.party, w.seller);
+    assert_eq!(second.hash, seller_response);
+    assert_eq!(second.submitted_at, started_at + 12 * 60 * 60);
+    let third = evidence.get(2).unwrap();
+    assert_eq!(third.party, w.buyer);
+    assert_eq!(third.hash, buyer_reply);
+    assert_eq!(third.submitted_at, started_at + 24 * 60 * 60);
+    let fourth = evidence.get(3).unwrap();
+    assert_eq!(fourth.party, w.seller);
+    assert_eq!(fourth.hash, seller_rebuttal);
+    assert_eq!(fourth.submitted_at, started_at + 36 * 60 * 60);
+
+    w.escrow.resolve(&w.id, &4_000);
+    assert_eq!(w.escrow.get_escrow(&w.id).status, EscrowStatus::Resolved);
+    assert_eq!(w.token.balance(&w.buyer), 400);
+    assert_eq!(w.token.balance(&w.seller), 600);
+}
+
+#[test]
 fn arbiter_cannot_rule_after_deadline() {
     let w = world();
     w.escrow

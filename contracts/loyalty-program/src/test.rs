@@ -111,6 +111,23 @@ fn tiers_upgrade_automatically_and_boost_earning() {
 }
 
 #[test]
+fn tier_bonus_rounds_half_up() {
+    let s = setup();
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(500 * UNIT));
+    assert_eq!(
+        s.client.get_account(&s.merchant, &s.customer).tier,
+        Tier::Gold
+    );
+
+    // Gold earns 1.25x: 70 base points plus a rounded 17.5-point bonus.
+    let earned = s
+        .client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(7 * UNIT));
+    assert_eq!(earned, 88);
+}
+
+#[test]
 fn redemption_spends_points_but_never_demotes_tier() {
     let s = setup();
     s.client
