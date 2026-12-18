@@ -30,6 +30,54 @@ fn setup() -> Setup<'static> {
 }
 
 #[test]
+fn auth_frame_allows_authorized_merchant_and_rejects_forged_signer() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let id = env.register(LoyaltyProgram, ());
+    let client = LoyaltyProgramClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "initialize",
+            args: (admin.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.initialize(&admin);
+
+    env.mock_auths(&[MockAuth {
+        address: &outsider,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "enroll",
+            args: (merchant.clone(), 10u32, 7u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_enroll(&merchant, &10, &7).is_err());
+
+    env.mock_auths(&[MockAuth {
+        address: &merchant,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "enroll",
+            args: (merchant.clone(), 10u32, 7u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.enroll(&merchant, &10, &7);
+}
+
+#[test]
 fn merchant_accrues_points_for_in_store_sales() {
     let s = setup();
     let earned = s

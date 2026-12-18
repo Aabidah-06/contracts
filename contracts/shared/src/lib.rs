@@ -72,11 +72,13 @@ pub fn extend_persistent<K>(env: &Env, key: &K)
 where
     K: IntoVal<Env, Val>,
 {
-    let bump = PERSISTENT_BUMP.min(env.ledger().max_entry_ttl());
+    let bump = PERSISTENT_BUMP.min(
+        env.ledger()
+            .max_live_until_ledger()
+            .saturating_sub(env.ledger().sequence()),
+    );
     let threshold = PERSISTENT_THRESHOLD.min(bump.saturating_sub(DAY_IN_LEDGERS));
-    env.storage()
-        .persistent()
-        .extend_ttl(key, threshold, bump);
+    env.storage().persistent().extend_ttl(key, threshold, bump);
 }
 
 /// Checks if a persistent storage entry has expired.
@@ -143,5 +145,61 @@ mod tests {
     #[test]
     fn split_fee_with_zero_bps_has_no_fee() {
         assert_eq!(split_fee(123_456, 0), Some((0, 123_456)));
+    }
+
+    #[test]
+    fn bps_of_invariants_across_boundary_inputs() {
+        let amounts = [
+            i128::MIN,
+            -1_000_000_000,
+            -1,
+            0,
+            1,
+            2,
+            499,
+            500,
+            999,
+            1_000,
+            10_000,
+            10_001,
+            1_000_000_000_000,
+            i128::MAX / BPS_DENOMINATOR as i128,
+            i128::MAX,
+        ];
+        let rates = [
+            0,
+            1,
+            250,
+            500,
+            4_999,
+            5_000,
+            5_001,
+            MAX_FEE_BPS,
+            BPS_DENOMINATOR,
+            BPS_DENOMINATOR + 1,
+            u32::MAX,
+        ];
+
+        for amount in amounts {
+            for bps in rates {
+                let res = bps_of(amount, bps);
+                if bps > BPS_DENOMINATOR {
+                    assert_eq!(res, None);
+                    continue;
+                }
+                if amount <= 0 {
+                    assert_eq!(res, Some(0));
+                    continue;
+                }
+                if let Some(fee) = res {
+                    assert!(fee >= 0);
+                    assert!(fee <= amount);
+                    let denom = BPS_DENOMINATOR as u128;
+                    let product = (amount as u128) * (bps as u128);
+                    let scaled_fee = (fee as u128) * denom;
+                    assert!(scaled_fee.abs_diff(product) <= denom / 2);
+                }
+            }
+        }
     }
 }

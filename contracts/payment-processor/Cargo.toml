@@ -17,3 +17,4 @@ shared = { workspace = true }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 merchant-registry = { workspace = true }
 loyalty-program = { workspace = true }
+proptest = "1"
