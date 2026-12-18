@@ -30,6 +30,54 @@ fn setup() -> Setup<'static> {
 }
 
 #[test]
+fn auth_frame_allows_authorized_merchant_and_rejects_forged_signer() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let id = env.register(LoyaltyProgram, ());
+    let client = LoyaltyProgramClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "initialize",
+            args: (admin.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.initialize(&admin);
+
+    env.mock_auths(&[MockAuth {
+        address: &outsider,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "enroll",
+            args: (merchant.clone(), 10u32, 7u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_enroll(&merchant, &10, &7).is_err());
+
+    env.mock_auths(&[MockAuth {
+        address: &merchant,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "enroll",
+            args: (merchant.clone(), 10u32, 7u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.enroll(&merchant, &10, &7);
+}
+
+#[test]
 fn merchant_accrues_points_for_in_store_sales() {
     let s = setup();
     let earned = s
@@ -85,8 +133,7 @@ fn merchant_can_freeze_and_unfreeze_customer_redemptions() {
 
     s.client.freeze_account(&s.merchant, &s.customer);
     assert_eq!(
-        s.client
-            .try_redeem(&s.merchant, &s.customer, &1),
+        s.client.try_redeem(&s.merchant, &s.customer, &1),
         Err(Ok(LoyaltyError::AccountFrozen))
     );
 
@@ -112,13 +159,11 @@ fn merchant_can_correct_spendable_points_without_changing_lifetime() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &(100 * UNIT));
 
     assert_eq!(
-        s.client
-            .correct_points(&s.merchant, &s.customer, &250),
+        s.client.correct_points(&s.merchant, &s.customer, &250),
         1_250
     );
     assert_eq!(
-        s.client
-            .correct_points(&s.merchant, &s.customer, &-100),
+        s.client.correct_points(&s.merchant, &s.customer, &-100),
         1_150
     );
 
@@ -135,13 +180,11 @@ fn point_correction_rejects_zero_and_overdrafts() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
 
     assert_eq!(
-        s.client
-            .try_correct_points(&s.merchant, &s.customer, &0),
+        s.client.try_correct_points(&s.merchant, &s.customer, &0),
         Err(Ok(LoyaltyError::InvalidAmount))
     );
     assert_eq!(
-        s.client
-            .try_correct_points(&s.merchant, &s.customer, &-11),
+        s.client.try_correct_points(&s.merchant, &s.customer, &-11),
         Err(Ok(LoyaltyError::InsufficientPoints))
     );
 }

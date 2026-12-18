@@ -43,8 +43,8 @@
 
 use shared::{extend_instance, extend_persistent};
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
-    symbol_short, String, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
+    Address, Env, Map, String, Symbol, Vec,
 };
 
 /// Maximum size of the signer set. Safe range: 1..=10.
@@ -93,13 +93,10 @@ pub enum TreasuryError {
     TimelockNotElapsed = 18,
     InvalidMemo = 19,
     Overflow = 20,
- fix/treasury-escrow-payment-docs-350-349-348-343
     /// A fund-moving proposal was executed after the ledger freshness window.
     StaleExecution = 21,
-
-    RecurringNotFound = 21,
-    InvalidFrequency = 22,
- main
+    RecurringNotFound = 22,
+    InvalidFrequency = 23,
 }
 
 #[contracttype]
@@ -255,7 +252,9 @@ pub struct Treasury;
 #[contractimpl]
 impl Treasury {
     /// Returns the contract interface version used for upgrade coordination.
-    pub fn contract_version(_env: Env) -> u32 { 1 }
+    pub fn contract_version(_env: Env) -> u32 {
+        1
+    }
 
     /// Bootstraps the signer set and threshold.
     ///
@@ -345,7 +344,12 @@ impl Treasury {
             action,
         }
         .publish(&env);
-        AdminAction { action: symbol_short!("propose"), actor: proposal.proposer.clone(), proposal_id: id }.publish(&env);
+        AdminAction {
+            action: symbol_short!("propose"),
+            actor: proposal.proposer.clone(),
+            proposal_id: id,
+        }
+        .publish(&env);
         Ok(id)
     }
 
@@ -365,11 +369,16 @@ impl Treasury {
         let approvals = proposal.approvals.len();
         ProposalApproved {
             id,
-            signer,
+            signer: signer.clone(),
             approvals,
         }
         .publish(&env);
-        AdminAction { action: symbol_short!("approve"), actor: signer.clone(), proposal_id: id }.publish(&env);
+        AdminAction {
+            action: symbol_short!("approve"),
+            actor: signer.clone(),
+            proposal_id: id,
+        }
+        .publish(&env);
         Ok(approvals)
     }
 
@@ -495,12 +504,12 @@ impl Treasury {
             Action::VaultWithdraw(vault, shares) => {
                 // Allowed while frozen and for revoked vaults: it only ever
                 // brings funds back into the treasury.
-                let amount_received =
-                    VaultClient::new(&env, &vault).withdraw(&env.current_contract_address(), &shares);
+                let amount_received = VaultClient::new(&env, &vault)
+                    .withdraw(&env.current_contract_address(), &shares);
                 VaultWithdrawalExecuted {
                     proposal_id: id,
                     vault: vault.clone(),
-                    shares: *shares,
+                    shares,
                     amount_received,
                 }
                 .publish(&env);
@@ -515,8 +524,111 @@ impl Treasury {
             action: proposal.action,
         }
         .publish(&env);
-        AdminAction { action: symbol_short!("execute"), actor: env.current_contract_address(), proposal_id: id }.publish(&env);
+        AdminAction {
+            action: symbol_short!("execute"),
+            actor: env.current_contract_address(),
+            proposal_id: id,
+        }
+        .publish(&env);
         Ok(())
+    }
+
+    /// Executes multiple approved withdrawal proposals in a single transaction,
+    /// aggregating payouts by `(token, recipient)` so each unique recipient
+    /// receives at most one token transfer per asset.
+    pub fn batch_execute_withdrawals(env: Env, ids: Vec<u64>) -> Result<u32, TreasuryError> {
+        if ids.is_empty() {
+            return Err(TreasuryError::InvalidAmount);
+        }
+        if Self::is_frozen(env.clone()) {
+            return Err(TreasuryError::Frozen);
+        }
+
+        let signers = Self::signers(&env)?;
+        let threshold = Self::threshold(env.clone());
+        let sequence = env.ledger().sequence();
+        let now = env.ledger().timestamp();
+
+        let mut seen_ids: Map<u64, bool> = Map::new(&env);
+        let mut proposals: Vec<Proposal> = Vec::new(&env);
+        // Aggregate per (token, recipient) while preserving token totals.
+        let mut payouts: Map<(Address, Address), i128> = Map::new(&env);
+        let mut token_totals: Map<Address, i128> = Map::new(&env);
+
+        for id in ids.iter() {
+            if seen_ids.contains_key(id) {
+                return Err(TreasuryError::AlreadyExecuted);
+            }
+            seen_ids.set(id, true);
+
+            let proposal = Self::open_proposal(&env, id)?;
+            if sequence.saturating_sub(proposal.requested_at_ledger) > MAX_EXECUTION_WINDOW {
+                return Err(TreasuryError::StaleExecution);
+            }
+            let valid = proposal
+                .approvals
+                .iter()
+                .filter(|a| signers.contains(a))
+                .count() as u32;
+            if valid < threshold {
+                return Err(TreasuryError::NotEnoughApprovals);
+            }
+            if now < Self::executable_at_of(&proposal) {
+                return Err(TreasuryError::TimelockNotElapsed);
+            }
+
+            let (token_id, to, amount) = match &proposal.action {
+                Action::Withdraw(token_id, to, amount) => (token_id.clone(), to.clone(), *amount),
+                _ => return Err(TreasuryError::InvalidAmount),
+            };
+            if amount <= 0 {
+                return Err(TreasuryError::InvalidAmount);
+            }
+
+            let pair = (token_id.clone(), to);
+            let prev = payouts.get(pair.clone()).unwrap_or(0);
+            let next = prev.checked_add(amount).ok_or(TreasuryError::Overflow)?;
+            payouts.set(pair, next);
+
+            let prev_tok = token_totals.get(token_id.clone()).unwrap_or(0);
+            let next_tok = prev_tok
+                .checked_add(amount)
+                .ok_or(TreasuryError::Overflow)?;
+            token_totals.set(token_id, next_tok);
+
+            proposals.push_back(proposal);
+        }
+
+        let this = env.current_contract_address();
+        for (token_id, needed) in token_totals.iter() {
+            let token_client = token::Client::new(&env, &token_id);
+            if token_client.balance(&this) < needed {
+                return Err(TreasuryError::InsufficientBalance);
+            }
+        }
+
+        let mut transfer_count = 0u32;
+        for ((token_id, to), amount) in payouts.iter() {
+            token::Client::new(&env, &token_id).transfer(&this, &to, &amount);
+            transfer_count += 1;
+        }
+
+        extend_instance(&env);
+        for mut proposal in proposals.iter() {
+            let id = proposal.id;
+            let action = proposal.action.clone();
+            proposal.status = ProposalStatus::Executed;
+            Self::save(&env, &proposal);
+            ProposalExecuted { id, action }.publish(&env);
+            AdminAction {
+                action: symbol_short!("execute"),
+                actor: this.clone(),
+                proposal_id: id,
+            }
+            .publish(&env);
+        }
+
+        Ok(transfer_count)
     }
 
     /// Withdraws a proposal. Only its proposer can cancel it.
@@ -528,7 +640,12 @@ impl Treasury {
         }
         proposal.status = ProposalStatus::Cancelled;
         Self::save(&env, &proposal);
-        AdminAction { action: symbol_short!("cancel"), actor: proposer, proposal_id: id }.publish(&env);
+        AdminAction {
+            action: symbol_short!("cancel"),
+            actor: proposer,
+            proposal_id: id,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -539,11 +656,16 @@ impl Treasury {
         env.storage().instance().set(&DataKey::Frozen, &true);
         extend_instance(&env);
         TreasuryFrozen {
-            by: signer,
+            by: signer.clone(),
             frozen: true,
         }
         .publish(&env);
-        AdminAction { action: symbol_short!("freeze"), actor: signer.clone(), proposal_id: 0 }.publish(&env);
+        AdminAction {
+            action: symbol_short!("freeze"),
+            actor: signer.clone(),
+            proposal_id: 0,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -609,7 +731,7 @@ impl Treasury {
         let mut executed = 0u32;
         for id in 1..=count {
             let key = DataKey::Recurring(id);
-            let Ok(mut recurring) = env
+            let Some(mut recurring) = env
                 .storage()
                 .persistent()
                 .get::<_, RecurringWithdrawal>(&key)
@@ -619,7 +741,11 @@ impl Treasury {
             if !recurring.active {
                 continue;
             }
-            if now < recurring.last_executed.saturating_add(recurring.frequency_secs) {
+            if now
+                < recurring
+                    .last_executed
+                    .saturating_add(recurring.frequency_secs)
+            {
                 continue;
             }
             let token = token::Client::new(&env, &recurring.token);

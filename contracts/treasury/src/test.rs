@@ -100,18 +100,9 @@ fn non_signers_cannot_propose_or_approve() {
 #[test]
 fn proposal_memo_length_is_bounded() {
     let s = setup();
-    let max_memo = String::from_bytes(
-        &s.env,
-        &soroban_sdk::Bytes::from_slice(&s.env, &[b'x'; MAX_MEMO_LEN as usize]),
-    );
-    let too_long = String::from_bytes(
-        &s.env,
-        &soroban_sdk::Bytes::from_slice(&s.env, &[b'x'; MAX_MEMO_LEN as usize + 1]),
-    );
-    assert!(s
-        .t
-        .try_propose(&s.a, &Action::Unfreeze, &max_memo)
-        .is_ok());
+    let max_memo = String::from_bytes(&s.env, &[b'x'; MAX_MEMO_LEN as usize]);
+    let too_long = String::from_bytes(&s.env, &[b'x'; MAX_MEMO_LEN as usize + 1]);
+    assert!(s.t.try_propose(&s.a, &Action::Unfreeze, &max_memo).is_ok());
     assert_eq!(
         s.t.try_propose(&s.a, &Action::Unfreeze, &too_long),
         Err(Ok(TreasuryError::InvalidMemo))
@@ -349,4 +340,180 @@ fn non_fund_actions_execute_without_waiting() {
     s.t.approve(&s.b, &id);
     s.t.execute(&id);
     assert_eq!(s.t.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn batch_execute_withdrawals_groups_by_recipient_in_single_tx() {
+    let s = setup();
+    let r1 = Address::generate(&s.env);
+    let r2 = Address::generate(&s.env);
+
+    let p1 = s.t.propose(
+        &s.a,
+        &Action::Withdraw(s.asset.clone(), r1.clone(), 150),
+        &memo(&s.env),
+    );
+    let p2 = s.t.propose(
+        &s.a,
+        &Action::Withdraw(s.asset.clone(), r2.clone(), 200),
+        &memo(&s.env),
+    );
+    let p3 = s.t.propose(
+        &s.a,
+        &Action::Withdraw(s.asset.clone(), r1.clone(), 250),
+        &memo(&s.env),
+    );
+    s.t.approve(&s.b, &p1);
+    s.t.approve(&s.b, &p2);
+    s.t.approve(&s.b, &p3);
+    mature_funds(&s);
+
+    // 3 withdrawal proposals across 2 unique recipients execute in 2 transfers.
+    let transfers = s.t.batch_execute_withdrawals(&vec![&s.env, p1, p2, p3]);
+    assert_eq!(transfers, 2);
+
+    let tc = token::Client::new(&s.env, &s.asset);
+    assert_eq!(tc.balance(&r1), 400);
+    assert_eq!(tc.balance(&r2), 200);
+    assert_eq!(s.t.balance(&s.asset), 400);
+    assert_eq!(s.t.get_proposal(&p1).status, ProposalStatus::Executed);
+    assert_eq!(s.t.get_proposal(&p2).status, ProposalStatus::Executed);
+    assert_eq!(s.t.get_proposal(&p3).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn batch_execute_withdrawals_rejects_duplicates_and_insufficient_balance_atomically() {
+    let s = setup();
+    let r1 = Address::generate(&s.env);
+    let p1 = s.t.propose(
+        &s.a,
+        &Action::Withdraw(s.asset.clone(), r1.clone(), 600),
+        &memo(&s.env),
+    );
+    let p2 = s.t.propose(
+        &s.a,
+        &Action::Withdraw(s.asset.clone(), r1.clone(), 500),
+        &memo(&s.env),
+    );
+    s.t.approve(&s.b, &p1);
+    s.t.approve(&s.b, &p2);
+    mature_funds(&s);
+
+    assert_eq!(
+        s.t.try_batch_execute_withdrawals(&vec![&s.env, p1, p1]),
+        Err(Ok(TreasuryError::AlreadyExecuted))
+    );
+    assert_eq!(
+        s.t.try_batch_execute_withdrawals(&vec![&s.env, p1, p2]),
+        Err(Ok(TreasuryError::InsufficientBalance))
+    );
+    assert_eq!(s.t.balance(&s.asset), 1_000);
+    assert_eq!(s.t.get_proposal(&p1).status, ProposalStatus::Open);
+    assert_eq!(s.t.get_proposal(&p2).status, ProposalStatus::Open);
+}
+
+#[test]
+fn multi_token_deposits_and_withdrawals_are_isolated() {
+    let s = setup();
+    let token_b = s
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&s.env))
+        .address();
+    StellarAssetClient::new(&s.env, &token_b).mint(&s.t.address, &2_500);
+
+    assert_eq!(s.t.balance(&s.asset), 1_000);
+    assert_eq!(s.t.balance(&token_b), 2_500);
+
+    let to_a = Address::generate(&s.env);
+    let to_b = Address::generate(&s.env);
+
+    let w_a = s.t.propose(
+        &s.a,
+        &Action::Withdraw(s.asset.clone(), to_a.clone(), 350),
+        &memo(&s.env),
+    );
+    let w_b1 = s.t.propose(
+        &s.a,
+        &Action::Withdraw(token_b.clone(), to_b.clone(), 900),
+        &memo(&s.env),
+    );
+    let w_b2 = s.t.propose(
+        &s.a,
+        &Action::Withdraw(token_b.clone(), to_b.clone(), 400),
+        &memo(&s.env),
+    );
+    s.t.approve(&s.b, &w_a);
+    s.t.approve(&s.b, &w_b1);
+    s.t.approve(&s.b, &w_b2);
+    mature_funds(&s);
+
+    let transfers =
+        s.t.batch_execute_withdrawals(&vec![&s.env, w_a, w_b1, w_b2]);
+    assert_eq!(transfers, 2);
+
+    assert_eq!(s.t.balance(&s.asset), 650);
+    assert_eq!(s.t.balance(&token_b), 1_200);
+    assert_eq!(token::Client::new(&s.env, &s.asset).balance(&to_a), 350);
+    assert_eq!(token::Client::new(&s.env, &token_b).balance(&to_b), 1_300);
+}
+
+#[test]
+fn auth_frame_allows_authorized_signer_and_rejects_missing_auth() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let id = env.register(Treasury, ());
+    let t = TreasuryClient::new(&env, &id);
+
+    env.mock_auths(&[
+        MockAuth {
+            address: &a,
+            invoke: &MockAuthInvoke {
+                contract: &id,
+                fn_name: "initialize",
+                args: (vec![&env, a.clone(), b.clone()], 2u32).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+        MockAuth {
+            address: &b,
+            invoke: &MockAuthInvoke {
+                contract: &id,
+                fn_name: "initialize",
+                args: (vec![&env, a.clone(), b.clone()], 2u32).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+    ]);
+    t.initialize(&vec![&env, a.clone(), b.clone()], &2);
+
+    let m = String::from_str(&env, "auth test");
+    env.mock_auths(&[MockAuth {
+        address: &a,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "propose",
+            args: (a.clone(), Action::Unfreeze, m.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let prop_id = t.propose(&a, &Action::Unfreeze, &m);
+    assert_eq!(prop_id, 1);
+
+    // Forged auth frame signed by `a` while invoking as `b` must fail.
+    env.mock_auths(&[MockAuth {
+        address: &a,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "approve",
+            args: (b.clone(), prop_id).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(t.try_approve(&b, &prop_id).is_err());
 }

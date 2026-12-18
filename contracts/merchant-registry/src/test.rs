@@ -1,7 +1,10 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::{testutils::{Address as _, Ledger}, vec, Env, String};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger},
+    vec, Env, String,
+};
 
 struct Setup<'a> {
     env: Env,
@@ -34,6 +37,75 @@ fn register(s: &Setup) {
         &s.settlement,
         &vec![&s.env, s.usdc.clone()],
     );
+}
+
+#[test]
+fn auth_frame_allows_authorized_owner_and_rejects_missing_or_forged_auth() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let id = env.register(MerchantRegistry, ());
+    let client = MerchantRegistryClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    let settlement = Address::generate(&env);
+    let usdc = Address::generate(&env);
+    let name = String::from_str(&env, "Auth Shop");
+    let assets = vec![&env, usdc.clone()];
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "initialize",
+            args: (admin.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.initialize(&admin);
+
+    // Forged auth frame signed by outsider instead of owner must be rejected.
+    env.mock_auths(&[MockAuth {
+        address: &outsider,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "register",
+            args: (
+                owner.clone(),
+                name.clone(),
+                settlement.clone(),
+                assets.clone(),
+            )
+                .into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client
+        .try_register(&owner, &name, &settlement, &assets)
+        .is_err());
+
+    // Proper auth frame from owner succeeds without mock_all_auths.
+    env.mock_auths(&[MockAuth {
+        address: &owner,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "register",
+            args: (
+                owner.clone(),
+                name.clone(),
+                settlement.clone(),
+                assets.clone(),
+            )
+                .into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.register(&owner, &name, &settlement, &assets);
+    assert_eq!(client.get_merchant(&owner).status, MerchantStatus::Pending);
 }
 
 #[test]
