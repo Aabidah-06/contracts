@@ -39,8 +39,9 @@
 //! `PaymentRefunded`) share the topic structure
 //! `["payment", status, merchant]` and carry `version: u32` so off-chain
 //! consumers can subscribe once and branch on `status` (`settled`, `split`,
-//! `refunded`). `version` is `EVENT_SCHEMA_VERSION`; bump it only for
-//! breaking field changes.
+//! `refunded`). `PaymentRefunded` includes both `payment_id` and the explicit
+//! `original_payment_id` correlation field. `version` is
+//! `EVENT_SCHEMA_VERSION`; bump it for breaking field changes.
 //!
 //! # Authorization
 //!
@@ -86,7 +87,6 @@ use shared::{
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
-    symbol_short, token, Address, BytesN, Env, Map, String, Symbol, Vec,
     symbol_short, token, Address, BytesN, Env, IntoVal, Map, String, Symbol, Vec,
 };
 
@@ -105,7 +105,7 @@ pub const MAX_METADATA_LEN: u32 = 256;
 
 /// Schema version carried on payment events so off-chain indexers can
 /// evolve without breaking existing consumers.
-pub const EVENT_SCHEMA_VERSION: u32 = 1;
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
 /// The subset of the merchant registry this contract calls.
 #[allow(dead_code)]
@@ -384,7 +384,9 @@ pub struct PaymentSplit {
     pub version: u32,
 }
 
-/// Refund event. Topics: `["payment", "refunded", merchant]`.
+/// Refund event. `original_payment_id` correlates the refund to its sale;
+/// `payment_id` remains as a compatibility alias. Topics:
+/// `["payment", "refunded", merchant]`.
 #[contractevent(topics = ["payment"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaymentRefunded {
@@ -392,6 +394,7 @@ pub struct PaymentRefunded {
     pub status: Symbol,
     #[topic]
     pub merchant: Address,
+    pub original_payment_id: u64,
     pub payment_id: u64,
     pub amount: i128,
     pub total_refunded: i128,
@@ -847,21 +850,7 @@ impl PaymentProcessor {
             PaymentRefunded {
                 status: symbol_short!("refunded"),
                 merchant: payment.merchant.clone(),
-                payment_id,
-                amount,
-                total_refunded: total,
-                reason: reason.clone(),
-                event_index: Self::next_event_index(&env),
-                version: EVENT_SCHEMA_VERSION,
-            }
-            ComplianceRecord {
-                kind: symbol_short!("refund"), merchant: payment.merchant.clone(), payment_id,
-                payer: payment.payer.clone(), settlement: payment.settlement.clone(), asset: payment.asset.clone(),
-                amount, fee: 0, order_ref: payment.order_ref.clone(), timestamp: env.ledger().timestamp(),
-            }.publish(&env);
-            PaymentRefunded {
-                status: symbol_short!("refunded"),
-                merchant: payment.merchant,
+                original_payment_id: payment_id,
                 payment_id,
                 amount,
                 total_refunded: total,
