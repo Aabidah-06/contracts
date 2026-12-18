@@ -30,6 +30,54 @@ fn setup() -> Setup<'static> {
 }
 
 #[test]
+fn auth_frame_allows_authorized_merchant_and_rejects_forged_signer() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let id = env.register(LoyaltyProgram, ());
+    let client = LoyaltyProgramClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "initialize",
+            args: (admin.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.initialize(&admin);
+
+    env.mock_auths(&[MockAuth {
+        address: &outsider,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "enroll",
+            args: (merchant.clone(), 10u32, 7u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_enroll(&merchant, &10, &7).is_err());
+
+    env.mock_auths(&[MockAuth {
+        address: &merchant,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "enroll",
+            args: (merchant.clone(), 10u32, 7u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.enroll(&merchant, &10, &7);
+}
+
+#[test]
 fn merchant_accrues_points_for_in_store_sales() {
     let s = setup();
     let earned = s
@@ -60,6 +108,23 @@ fn tiers_upgrade_automatically_and_boost_earning() {
         .client
         .accrue(&s.merchant, &s.merchant, &s.customer, &(10 * UNIT));
     assert_eq!(earned, 110);
+}
+
+#[test]
+fn tier_bonus_rounds_half_up() {
+    let s = setup();
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(500 * UNIT));
+    assert_eq!(
+        s.client.get_account(&s.merchant, &s.customer).tier,
+        Tier::Gold
+    );
+
+    // Gold earns 1.25x: 70 base points plus a rounded 17.5-point bonus.
+    let earned = s
+        .client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(7 * UNIT));
+    assert_eq!(earned, 88);
 }
 
 #[test]
@@ -184,6 +249,56 @@ fn quote_matches_accrual() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &(10 * UNIT));
     assert_eq!(quoted, earned);
     assert_eq!(earned, 125);
+}
+
+#[test]
+fn transfer_points_moves_spendable_balance_without_changing_tiers() {
+    let s = setup();
+    let receiver = Address::generate(&s.env);
+    // Sender reaches Silver (1,000 lifetime points); receiver earns 500 Bronze points.
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(100 * UNIT));
+    s.client
+        .accrue(&s.merchant, &s.merchant, &receiver, &(50 * UNIT));
+
+    let remaining = s
+        .client
+        .transfer_points(&s.merchant, &s.customer, &receiver, &600);
+    assert_eq!(remaining, 400);
+
+    let sender_view = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(sender_view.points, 400);
+    assert_eq!(sender_view.lifetime, 1_000);
+    assert_eq!(sender_view.tier, Tier::Silver);
+
+    let receiver_view = s.client.get_account(&s.merchant, &receiver);
+    assert_eq!(receiver_view.points, 1_100);
+    // Lifetime stays at 500 so receiver remains Bronze despite >1,000 spendable points.
+    assert_eq!(receiver_view.lifetime, 500);
+    assert_eq!(receiver_view.tier, Tier::Bronze);
+
+    assert_eq!(
+        s.client
+            .try_transfer_points(&s.merchant, &s.customer, &receiver, &0),
+        Err(Ok(LoyaltyError::InvalidAmount))
+    );
+    assert_eq!(
+        s.client
+            .try_transfer_points(&s.merchant, &s.customer, &s.customer, &10),
+        Err(Ok(LoyaltyError::InvalidAmount))
+    );
+    assert_eq!(
+        s.client
+            .try_transfer_points(&s.merchant, &s.customer, &receiver, &401),
+        Err(Ok(LoyaltyError::InsufficientPoints))
+    );
+
+    s.client.freeze_account(&s.merchant, &receiver);
+    assert_eq!(
+        s.client
+            .try_transfer_points(&s.merchant, &s.customer, &receiver, &10),
+        Err(Ok(LoyaltyError::AccountFrozen))
+    );
 }
 
 #[test]

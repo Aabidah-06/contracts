@@ -5,9 +5,66 @@
 //! arbiter can never strand funds in escrow indefinitely: once the deadline
 //! passes, anyone can apply the default for the dispute's reason.
 
-use soroban_sdk::contracttype;
+use soroban_sdk::{contracttype, Address, BytesN, Env, Vec};
 
-use crate::PartyRole;
+use shared::extend_persistent;
+
+use crate::{DataKey, EscrowError, Evidence, EvidenceSubmitted, PartyRole, MAX_EVIDENCE};
+
+/// Evidence records stored separately from [`crate::Escrow`] and indexed by
+/// dispute ID so normal escrow reads do not deserialize evidence payloads.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeEvidence {
+    pub dispute_id: u64,
+    pub items: Vec<Evidence>,
+}
+
+/// Loads [`DisputeEvidence`] for `dispute_id` only when explicitly requested.
+/// Falls back to legacy `DataKey::Evidence(dispute_id)` entries if present.
+pub(crate) fn load_evidence(env: &Env, dispute_id: u64) -> DisputeEvidence {
+    let key = DataKey::DisputeEvidence(dispute_id);
+    if let Some(evidence) = env.storage().persistent().get::<_, DisputeEvidence>(&key) {
+        extend_persistent(env, &key);
+        return evidence;
+    }
+    let legacy_key = DataKey::Evidence(dispute_id);
+    let items: Vec<Evidence> = env
+        .storage()
+        .persistent()
+        .get(&legacy_key)
+        .unwrap_or_else(|| Vec::new(env));
+    DisputeEvidence { dispute_id, items }
+}
+
+/// Appends one off-chain evidence hash into separate [`DisputeEvidence`]
+/// storage keyed by `dispute_id`.
+pub(crate) fn append_evidence(
+    env: &Env,
+    dispute_id: u64,
+    party: &Address,
+    hash: BytesN<32>,
+) -> Result<u32, EscrowError> {
+    let key = DataKey::DisputeEvidence(dispute_id);
+    let mut record = load_evidence(env, dispute_id);
+    if record.items.len() >= MAX_EVIDENCE {
+        return Err(EscrowError::TooMuchEvidence);
+    }
+    record.items.push_back(Evidence {
+        party: party.clone(),
+        hash: hash.clone(),
+        submitted_at: env.ledger().timestamp(),
+    });
+    env.storage().persistent().set(&key, &record);
+    extend_persistent(env, &key);
+    EvidenceSubmitted {
+        id: dispute_id,
+        party: party.clone(),
+        hash,
+    }
+    .publish(env);
+    Ok(record.items.len())
+}
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
