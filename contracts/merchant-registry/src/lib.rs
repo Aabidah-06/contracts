@@ -164,7 +164,9 @@ pub struct MerchantRegistry;
 #[contractimpl]
 impl MerchantRegistry {
     /// Returns the contract interface version used for upgrade coordination.
-    pub fn contract_version(_env: Env) -> u32 { 1 }
+    pub fn contract_version(_env: Env) -> u32 {
+        1
+    }
 
     /// Initializes the merchant registry.
     ///
@@ -251,6 +253,12 @@ impl MerchantRegistry {
         Self::validate_assets(&accepted_assets)?;
 
         let mut merchant = Self::load(&env, &owner)?;
+        if matches!(
+            merchant.status,
+            MerchantStatus::Suspended | MerchantStatus::Deregistered
+        ) {
+            return Err(RegistryError::InvalidStatusTransition);
+        }
         merchant.settlement = settlement.clone();
         merchant.accepted_assets = accepted_assets.clone();
         merchant.updated_at = env.ledger().timestamp();
@@ -268,6 +276,13 @@ impl MerchantRegistry {
     pub fn register_webhook(env: Env, owner: Address, url: String) -> Result<(), RegistryError> {
         Self::require_not_paused(&env)?;
         owner.require_auth();
+        let merchant = Self::load(&env, &owner)?;
+        if matches!(
+            merchant.status,
+            MerchantStatus::Suspended | MerchantStatus::Deregistered
+        ) {
+            return Err(RegistryError::InvalidStatusTransition);
+        }
         WebhookRegistered { owner, url }.publish(&env);
         Ok(())
     }
@@ -291,13 +306,8 @@ impl MerchantRegistry {
         Self::admin(&env)?.require_auth();
         let mut approved = 0;
         for owner in owners.iter() {
-            if Self::apply_status(
-                &env,
-                owner,
-                MerchantStatus::Pending,
-                MerchantStatus::Active,
-            )
-            .is_ok()
+            if Self::apply_status(&env, owner, MerchantStatus::Pending, MerchantStatus::Active)
+                .is_ok()
             {
                 approved += 1;
             }
@@ -344,6 +354,10 @@ impl MerchantRegistry {
         )
     }
 
+    pub fn suspend_merchant(env: Env, owner: Address) -> Result<(), RegistryError> {
+        Self::suspend(env, owner)
+    }
+
     pub fn reinstate(env: Env, owner: Address) -> Result<(), RegistryError> {
         Self::set_status(
             &env,
@@ -351,6 +365,10 @@ impl MerchantRegistry {
             MerchantStatus::Suspended,
             MerchantStatus::Active,
         )
+    }
+
+    pub fn reactivate_merchant(env: Env, owner: Address) -> Result<(), RegistryError> {
+        Self::reinstate(env, owner)
     }
 
     /// Permanently removes a merchant from checkout and asks the configured
@@ -485,7 +503,7 @@ impl MerchantRegistry {
     }
 
     fn require_not_paused(env: &Env) -> Result<(), RegistryError> {
-        if Self::is_paused(env) {
+        if Self::is_paused(env.clone()) {
             return Err(RegistryError::Paused);
         }
         Ok(())

@@ -1,7 +1,10 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::{testutils::{Address as _, Ledger}, vec, Env, String};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger},
+    vec, Env, String,
+};
 
 struct Setup<'a> {
     env: Env,
@@ -299,4 +302,51 @@ fn checkout_target_returns_settlement_only_when_payable() {
 
     s.client.suspend(&s.owner);
     assert_eq!(s.client.checkout_target(&s.owner, &s.usdc), None);
+}
+
+#[test]
+fn suspend_and_reactivate_merchant_gates_operations_and_preserves_history() {
+    let s = setup();
+    register(&s);
+    s.client.approve(&s.owner);
+    let registered_at = s.client.get_merchant(&s.owner).registered_at;
+
+    s.client.suspend_merchant(&s.owner);
+    assert_eq!(
+        s.client.get_merchant(&s.owner).status,
+        MerchantStatus::Suspended
+    );
+    assert!(!s.client.is_active(&s.owner));
+    assert!(!s.client.accepts(&s.owner, &s.usdc));
+    assert_eq!(s.client.checkout_target(&s.owner, &s.usdc), None);
+    assert_eq!(
+        s.client.try_settlement_of(&s.owner),
+        Err(Ok(RegistryError::InvalidStatusTransition))
+    );
+    assert_eq!(
+        s.client
+            .try_update_profile(&s.owner, &s.settlement, &vec![&s.env, s.usdc.clone()]),
+        Err(Ok(RegistryError::InvalidStatusTransition))
+    );
+    assert_eq!(
+        s.client
+            .try_register_webhook(&s.owner, &String::from_str(&s.env, "https://pos.test/hook")),
+        Err(Ok(RegistryError::InvalidStatusTransition))
+    );
+
+    s.client.reactivate_merchant(&s.owner);
+    let reactivated = s.client.get_merchant(&s.owner);
+    assert_eq!(reactivated.status, MerchantStatus::Active);
+    assert_eq!(reactivated.registered_at, registered_at);
+    assert!(s.client.is_active(&s.owner));
+    assert_eq!(
+        s.client.checkout_target(&s.owner, &s.usdc),
+        Some(s.settlement.clone())
+    );
+
+    s.client.deregister(&s.owner);
+    assert_eq!(
+        s.client.try_reactivate_merchant(&s.owner),
+        Err(Ok(RegistryError::InvalidStatusTransition))
+    );
 }

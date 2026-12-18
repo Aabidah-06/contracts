@@ -68,6 +68,7 @@ fn arbitration_window_accepts_exactly_its_limits() {
             &1_000,
             &release_at,
             &(MIN_ARBITRATION_WINDOW - 1),
+            &(START + 33 * DAY),
         ),
         Err(Ok(EscrowError::InvalidSchedule))
     );
@@ -81,6 +82,7 @@ fn arbitration_window_accepts_exactly_its_limits() {
             &1_000,
             &release_at,
             &MIN_ARBITRATION_WINDOW,
+            &(START + 33 * DAY),
         )
         .is_ok());
 
@@ -93,6 +95,7 @@ fn arbitration_window_accepts_exactly_its_limits() {
             &1_000,
             &release_at,
             &(MAX_ARBITRATION_WINDOW + 1),
+            &(START + 33 * DAY),
         ),
         Err(Ok(EscrowError::InvalidSchedule))
     );
@@ -106,6 +109,7 @@ fn arbitration_window_accepts_exactly_its_limits() {
             &1_000,
             &release_at,
             &MAX_ARBITRATION_WINDOW,
+            &(START + 33 * DAY),
         )
         .is_ok());
 }
@@ -148,6 +152,7 @@ fn default_ruling_applies_one_second_after_the_deadline() {
         &1_000,
         &(START + 3 * DAY),
         &(2 * DAY),
+        &(START + 33 * DAY),
     );
     w.escrow
         .raise_dispute(&w.buyer, &id, &DisputeReason::NonDelivery, &None);
@@ -178,6 +183,7 @@ fn insured_escrow_needs_a_premium_of_at_least_one_unit() {
             &99,
             &release_at,
             &(2 * DAY),
+            &(START + 33 * DAY),
         ),
         Err(Ok(EscrowError::InvalidAmount))
     );
@@ -192,7 +198,76 @@ fn insured_escrow_needs_a_premium_of_at_least_one_unit() {
         &100,
         &release_at,
         &(2 * DAY),
+        &(START + 33 * DAY),
     );
     assert_eq!(w.escrow.insurance_balance(&w.asset), 1);
     assert_eq!(w.token.balance(&w.buyer), 899);
+}
+
+#[test]
+fn dispute_opened_just_before_release_blocks_release() {
+    let w = world(1_000);
+    let id = w.escrow.create(
+        &w.buyer,
+        &w.seller,
+        &w.arbiter,
+        &w.asset,
+        &1_000,
+        &(START + 3 * DAY),
+        &(2 * DAY),
+        &(START + 33 * DAY),
+    );
+
+    // Move right past the lock period, then raise a dispute immediately before release.
+    advance(&w, escrow_service::MIN_ESCROW_LOCK_PERIOD);
+    w.escrow
+        .raise_dispute(&w.buyer, &id, &DisputeReason::Defective, &None);
+
+    assert_eq!(
+        w.escrow.try_release(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        w.escrow.try_release_partial(&id, &100),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(w.token.balance(&w.seller), 0);
+    assert_eq!(w.token.balance(&w.escrow.address), 1_000);
+}
+
+#[test]
+fn release_attempted_during_active_dispute_fails_until_resolved() {
+    let w = world(1_000);
+    let id = w.escrow.create(
+        &w.buyer,
+        &w.seller,
+        &w.arbiter,
+        &w.asset,
+        &1_000,
+        &(START + 3 * DAY),
+        &(2 * DAY),
+        &(START + 33 * DAY),
+    );
+    w.escrow
+        .raise_dispute(&w.buyer, &id, &DisputeReason::WrongItem, &None);
+
+    // Even after release_at passes, release/partial release/claim/refund fail while Disputed.
+    advance(&w, 3 * DAY);
+    assert_eq!(
+        w.escrow.try_release(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        w.escrow.try_release_partial(&id, &250),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(w.escrow.try_claim(&id), Err(Ok(EscrowError::InvalidStatus)));
+    assert_eq!(
+        w.escrow.try_refund(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    w.escrow.resolve(&id, &4_000);
+    assert_eq!(w.token.balance(&w.buyer), 400);
+    assert_eq!(w.token.balance(&w.seller), 600);
 }

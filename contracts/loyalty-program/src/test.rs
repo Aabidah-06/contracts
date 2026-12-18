@@ -85,8 +85,7 @@ fn merchant_can_freeze_and_unfreeze_customer_redemptions() {
 
     s.client.freeze_account(&s.merchant, &s.customer);
     assert_eq!(
-        s.client
-            .try_redeem(&s.merchant, &s.customer, &1),
+        s.client.try_redeem(&s.merchant, &s.customer, &1),
         Err(Ok(LoyaltyError::AccountFrozen))
     );
 
@@ -112,13 +111,11 @@ fn merchant_can_correct_spendable_points_without_changing_lifetime() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &(100 * UNIT));
 
     assert_eq!(
-        s.client
-            .correct_points(&s.merchant, &s.customer, &250),
+        s.client.correct_points(&s.merchant, &s.customer, &250),
         1_250
     );
     assert_eq!(
-        s.client
-            .correct_points(&s.merchant, &s.customer, &-100),
+        s.client.correct_points(&s.merchant, &s.customer, &-100),
         1_150
     );
 
@@ -135,13 +132,11 @@ fn point_correction_rejects_zero_and_overdrafts() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
 
     assert_eq!(
-        s.client
-            .try_correct_points(&s.merchant, &s.customer, &0),
+        s.client.try_correct_points(&s.merchant, &s.customer, &0),
         Err(Ok(LoyaltyError::InvalidAmount))
     );
     assert_eq!(
-        s.client
-            .try_correct_points(&s.merchant, &s.customer, &-11),
+        s.client.try_correct_points(&s.merchant, &s.customer, &-11),
         Err(Ok(LoyaltyError::InsufficientPoints))
     );
 }
@@ -189,6 +184,56 @@ fn quote_matches_accrual() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &(10 * UNIT));
     assert_eq!(quoted, earned);
     assert_eq!(earned, 125);
+}
+
+#[test]
+fn transfer_points_moves_spendable_balance_without_changing_tiers() {
+    let s = setup();
+    let receiver = Address::generate(&s.env);
+    // Sender reaches Silver (1,000 lifetime points); receiver earns 500 Bronze points.
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(100 * UNIT));
+    s.client
+        .accrue(&s.merchant, &s.merchant, &receiver, &(50 * UNIT));
+
+    let remaining = s
+        .client
+        .transfer_points(&s.merchant, &s.customer, &receiver, &600);
+    assert_eq!(remaining, 400);
+
+    let sender_view = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(sender_view.points, 400);
+    assert_eq!(sender_view.lifetime, 1_000);
+    assert_eq!(sender_view.tier, Tier::Silver);
+
+    let receiver_view = s.client.get_account(&s.merchant, &receiver);
+    assert_eq!(receiver_view.points, 1_100);
+    // Lifetime stays at 500 so receiver remains Bronze despite >1,000 spendable points.
+    assert_eq!(receiver_view.lifetime, 500);
+    assert_eq!(receiver_view.tier, Tier::Bronze);
+
+    assert_eq!(
+        s.client
+            .try_transfer_points(&s.merchant, &s.customer, &receiver, &0),
+        Err(Ok(LoyaltyError::InvalidAmount))
+    );
+    assert_eq!(
+        s.client
+            .try_transfer_points(&s.merchant, &s.customer, &s.customer, &10),
+        Err(Ok(LoyaltyError::InvalidAmount))
+    );
+    assert_eq!(
+        s.client
+            .try_transfer_points(&s.merchant, &s.customer, &receiver, &401),
+        Err(Ok(LoyaltyError::InsufficientPoints))
+    );
+
+    s.client.freeze_account(&s.merchant, &receiver);
+    assert_eq!(
+        s.client
+            .try_transfer_points(&s.merchant, &s.customer, &receiver, &10),
+        Err(Ok(LoyaltyError::AccountFrozen))
+    );
 }
 
 #[test]

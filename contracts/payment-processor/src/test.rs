@@ -247,6 +247,27 @@ fn input_validation() {
     );
 }
 
+#[test]
+fn expired_token_allowance_is_rejected() {
+    let s = setup(100);
+    let spender = s.pp.address.clone();
+    let seq = s.env.ledger().sequence();
+
+    // Grant short-lived allowance expiring 5 ledgers from now.
+    s.token
+        .approve(&s.payer, &spender, &(50 * UNIT), &(seq + 5));
+    assert_eq!(s.token.allowance(&s.payer, &spender), 50 * UNIT);
+
+    // Advance ledger sequence past expiry and verify allowance expires.
+    s.env.ledger().with_mut(|l| l.sequence_number = seq + 6);
+    assert_eq!(s.token.allowance(&s.payer, &spender), 0);
+    assert!(s
+        .token
+        .try_transfer_from(&spender, &s.payer, &s.settlement, &(10 * UNIT))
+        .is_err());
+    assert_eq!(s.token.balance(&s.settlement), 0);
+}
+
 fn line(merchant: &Address, amount: i128, order_ref: String) -> BatchLine {
     BatchLine {
         merchant: merchant.clone(),
@@ -472,14 +493,17 @@ fn batch_size_limits_and_pause() {
     );
 }
 
-
 #[contract]
 struct TestPriceOracle;
 
 #[contractimpl]
 impl TestPriceOracle {
-    pub fn normalize(_env: Env, _asset: Address, amount: i128) -> i128 { amount * 2 }
-    pub fn denormalize(_env: Env, _asset: Address, amount: i128) -> i128 { amount / 2 }
+    pub fn normalize(_env: Env, _asset: Address, amount: i128) -> i128 {
+        amount * 2
+    }
+    pub fn denormalize(_env: Env, _asset: Address, amount: i128) -> i128 {
+        amount / 2
+    }
 }
 
 #[test]
@@ -497,10 +521,23 @@ fn batch_total_overflow_is_rejected_before_settlement() {
     let s = setup(0);
     let lines = vec![
         &s.env,
-        BatchLine { merchant: s.merchant.clone(), amount: i128::MAX, order_ref: order(&s.env, "OVERFLOW-1"), category: order(&s.env, "batch") },
-        BatchLine { merchant: s.merchant.clone(), amount: 1, order_ref: order(&s.env, "OVERFLOW-2"), category: order(&s.env, "batch") },
+        BatchLine {
+            merchant: s.merchant.clone(),
+            amount: i128::MAX,
+            order_ref: order(&s.env, "OVERFLOW-1"),
+            category: order(&s.env, "batch"),
+        },
+        BatchLine {
+            merchant: s.merchant.clone(),
+            amount: 1,
+            order_ref: order(&s.env, "OVERFLOW-2"),
+            category: order(&s.env, "batch"),
+        },
     ];
-    assert_eq!(s.pp.try_pay_batch(&s.payer, &s.asset, &lines), Err(Ok(PaymentError::Overflow)));
+    assert_eq!(
+        s.pp.try_pay_batch(&s.payer, &s.asset, &lines),
+        Err(Ok(PaymentError::Overflow))
+    );
 }
 
 #[test]
@@ -510,13 +547,20 @@ fn treasury_redirect_is_delayed_for_seven_days() {
     let now = s.env.ledger().timestamp();
     s.pp.set_treasury(&next);
     assert_eq!(s.pp.get_config().treasury, s.treasury);
-    assert_eq!(s.pp.get_pending_treasury_change().unwrap().execute_after, now + TREASURY_CHANGE_DELAY);
-    assert_eq!(s.pp.try_execute_treasury_change(), Err(Ok(PaymentError::TreasuryChangeNotReady)));
-    s.env.ledger().with_mut(|l| l.timestamp = now + TREASURY_CHANGE_DELAY);
+    assert_eq!(
+        s.pp.get_pending_treasury_change().unwrap().execute_after,
+        now + TREASURY_CHANGE_DELAY
+    );
+    assert_eq!(
+        s.pp.try_execute_treasury_change(),
+        Err(Ok(PaymentError::TreasuryChangeNotReady))
+    );
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp = now + TREASURY_CHANGE_DELAY);
     s.pp.execute_treasury_change();
     assert_eq!(s.pp.get_config().treasury, next);
 }
-
 
 #[test]
 fn admin_roles_default_to_legacy_admin_and_can_be_separated() {
@@ -535,16 +579,15 @@ fn admin_roles_default_to_legacy_admin_and_can_be_separated() {
     assert_eq!(roles.upgrade_admin, upgrade_admin);
 }
 
-
 #[test]
 fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     let s = setup(250);
     let key = DataKey::MerchantPaymentCount(s.merchant.clone());
-    assert!(!s.env.as_contract(&s.pp.address, || {
-        s.env.storage().persistent().has(&key)
-    }));
+    assert!(!s
+        .env
+        .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
     assert_eq!(s.pp.merchant_payment_count(&s.merchant), 0);
-    assert!(!s.env.as_contract(&s.pp.address, || {
-        s.env.storage().persistent().has(&key)
-    }));
+    assert!(!s
+        .env
+        .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
 }
