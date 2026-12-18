@@ -472,14 +472,17 @@ fn batch_size_limits_and_pause() {
     );
 }
 
-
 #[contract]
 struct TestPriceOracle;
 
 #[contractimpl]
 impl TestPriceOracle {
-    pub fn normalize(_env: Env, _asset: Address, amount: i128) -> i128 { amount * 2 }
-    pub fn denormalize(_env: Env, _asset: Address, amount: i128) -> i128 { amount / 2 }
+    pub fn normalize(_env: Env, _asset: Address, amount: i128) -> i128 {
+        amount * 2
+    }
+    pub fn denormalize(_env: Env, _asset: Address, amount: i128) -> i128 {
+        amount / 2
+    }
 }
 
 #[test]
@@ -497,10 +500,23 @@ fn batch_total_overflow_is_rejected_before_settlement() {
     let s = setup(0);
     let lines = vec![
         &s.env,
-        BatchLine { merchant: s.merchant.clone(), amount: i128::MAX, order_ref: order(&s.env, "OVERFLOW-1"), category: order(&s.env, "batch") },
-        BatchLine { merchant: s.merchant.clone(), amount: 1, order_ref: order(&s.env, "OVERFLOW-2"), category: order(&s.env, "batch") },
+        BatchLine {
+            merchant: s.merchant.clone(),
+            amount: i128::MAX,
+            order_ref: order(&s.env, "OVERFLOW-1"),
+            category: order(&s.env, "batch"),
+        },
+        BatchLine {
+            merchant: s.merchant.clone(),
+            amount: 1,
+            order_ref: order(&s.env, "OVERFLOW-2"),
+            category: order(&s.env, "batch"),
+        },
     ];
-    assert_eq!(s.pp.try_pay_batch(&s.payer, &s.asset, &lines), Err(Ok(PaymentError::Overflow)));
+    assert_eq!(
+        s.pp.try_pay_batch(&s.payer, &s.asset, &lines),
+        Err(Ok(PaymentError::Overflow))
+    );
 }
 
 #[test]
@@ -510,13 +526,20 @@ fn treasury_redirect_is_delayed_for_seven_days() {
     let now = s.env.ledger().timestamp();
     s.pp.set_treasury(&next);
     assert_eq!(s.pp.get_config().treasury, s.treasury);
-    assert_eq!(s.pp.get_pending_treasury_change().unwrap().execute_after, now + TREASURY_CHANGE_DELAY);
-    assert_eq!(s.pp.try_execute_treasury_change(), Err(Ok(PaymentError::TreasuryChangeNotReady)));
-    s.env.ledger().with_mut(|l| l.timestamp = now + TREASURY_CHANGE_DELAY);
+    assert_eq!(
+        s.pp.get_pending_treasury_change().unwrap().execute_after,
+        now + TREASURY_CHANGE_DELAY
+    );
+    assert_eq!(
+        s.pp.try_execute_treasury_change(),
+        Err(Ok(PaymentError::TreasuryChangeNotReady))
+    );
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp = now + TREASURY_CHANGE_DELAY);
     s.pp.execute_treasury_change();
     assert_eq!(s.pp.get_config().treasury, next);
 }
-
 
 #[test]
 fn admin_roles_default_to_legacy_admin_and_can_be_separated() {
@@ -535,16 +558,62 @@ fn admin_roles_default_to_legacy_admin_and_can_be_separated() {
     assert_eq!(roles.upgrade_admin, upgrade_admin);
 }
 
-
 #[test]
 fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     let s = setup(250);
     let key = DataKey::MerchantPaymentCount(s.merchant.clone());
-    assert!(!s.env.as_contract(&s.pp.address, || {
-        s.env.storage().persistent().has(&key)
-    }));
+    assert!(!s
+        .env
+        .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
     assert_eq!(s.pp.merchant_payment_count(&s.merchant), 0);
-    assert!(!s.env.as_contract(&s.pp.address, || {
-        s.env.storage().persistent().has(&key)
-    }));
+    assert!(!s
+        .env
+        .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
+}
+
+mod fee_invariants {
+    use super::*;
+    use proptest::prelude::*;
+    use shared::{bps_of, split_fee, BPS_DENOMINATOR};
+
+    proptest! {
+        #[test]
+        fn fee_and_payout_preserve_amount_and_bounds(
+            amount in 1i128..=(i128::MAX / (BPS_DENOMINATOR as i128)),
+            bps in 0u32..=MAX_FEE_BPS,
+        ) {
+            let fee = bps_of(amount, bps).expect("fee within valid bounds");
+            let (split_f, payout) = split_fee(amount, bps).expect("split within valid bounds");
+            prop_assert_eq!(fee, split_f);
+            prop_assert_eq!(fee + payout, amount);
+            prop_assert!(fee >= 0);
+            prop_assert!(fee <= amount);
+        }
+
+        #[test]
+        fn negative_or_zero_amounts_never_yield_negative_fee(
+            amount in -1_000_000_000i128..=0i128,
+            bps in 0u32..=BPS_DENOMINATOR,
+        ) {
+            let (fee, payout) = split_fee(amount, bps).expect("non-positive amounts clamp cleanly");
+            prop_assert_eq!(fee, 0);
+            prop_assert_eq!(fee + payout, amount);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn contract_quote_satisfies_fee_invariants(
+            amount in 1i128..=1_000_000_000_000i128,
+            fee_bps in 0u32..=MAX_FEE_BPS,
+        ) {
+            let s = setup(fee_bps);
+            let (fee, payout) = s.pp.quote(&amount);
+            prop_assert_eq!(fee + payout, amount);
+            prop_assert!(fee >= 0);
+            prop_assert!(fee <= amount);
+        }
+    }
 }
