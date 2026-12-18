@@ -85,8 +85,7 @@ fn merchant_can_freeze_and_unfreeze_customer_redemptions() {
 
     s.client.freeze_account(&s.merchant, &s.customer);
     assert_eq!(
-        s.client
-            .try_redeem(&s.merchant, &s.customer, &1),
+        s.client.try_redeem(&s.merchant, &s.customer, &1),
         Err(Ok(LoyaltyError::AccountFrozen))
     );
 
@@ -112,13 +111,11 @@ fn merchant_can_correct_spendable_points_without_changing_lifetime() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &(100 * UNIT));
 
     assert_eq!(
-        s.client
-            .correct_points(&s.merchant, &s.customer, &250),
+        s.client.correct_points(&s.merchant, &s.customer, &250),
         1_250
     );
     assert_eq!(
-        s.client
-            .correct_points(&s.merchant, &s.customer, &-100),
+        s.client.correct_points(&s.merchant, &s.customer, &-100),
         1_150
     );
 
@@ -135,13 +132,11 @@ fn point_correction_rejects_zero_and_overdrafts() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
 
     assert_eq!(
-        s.client
-            .try_correct_points(&s.merchant, &s.customer, &0),
+        s.client.try_correct_points(&s.merchant, &s.customer, &0),
         Err(Ok(LoyaltyError::InvalidAmount))
     );
     assert_eq!(
-        s.client
-            .try_correct_points(&s.merchant, &s.customer, &-11),
+        s.client.try_correct_points(&s.merchant, &s.customer, &-11),
         Err(Ok(LoyaltyError::InsufficientPoints))
     );
 }
@@ -285,4 +280,57 @@ fn processor_written_by_the_old_version_is_still_honored() {
     assert_eq!(s.client.processors().len(), 2);
     s.client.remove_processor(&legacy);
     assert_eq!(s.client.processors(), soroban_sdk::vec![&s.env, new]);
+}
+
+#[test]
+fn tier_downgrade_prevented_at_every_tier_boundary() {
+    let s = setup();
+
+    // Bronze -> Silver threshold (1,000 lifetime points).
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(100 * UNIT));
+    let silver = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(silver.tier, Tier::Silver);
+    assert_eq!(silver.points, SILVER_THRESHOLD);
+    let remaining_silver = s.client.redeem(&s.merchant, &s.customer, &1);
+    assert_eq!(remaining_silver, SILVER_THRESHOLD - 1);
+    let after_silver = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(after_silver.tier, Tier::Silver);
+    assert_eq!(
+        after_silver.to_next_tier,
+        GOLD_THRESHOLD - after_silver.lifetime
+    );
+
+    // Silver -> Gold threshold (5,000 lifetime points); spend down to 4,999.
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(400 * UNIT));
+    let gold = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(gold.tier, Tier::Gold);
+    assert!(gold.points >= GOLD_THRESHOLD);
+    let spend_to_below_gold = gold.points - (GOLD_THRESHOLD - 1);
+    let remaining_gold = s
+        .client
+        .redeem(&s.merchant, &s.customer, &spend_to_below_gold);
+    assert_eq!(remaining_gold, GOLD_THRESHOLD - 1);
+    let after_gold = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(after_gold.tier, Tier::Gold);
+    assert_eq!(
+        after_gold.to_next_tier,
+        PLATINUM_THRESHOLD - after_gold.lifetime
+    );
+
+    // Gold -> Platinum threshold (20,000 lifetime points); spend down to 19,999.
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(1_500 * UNIT));
+    let plat = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(plat.tier, Tier::Platinum);
+    assert!(plat.points >= PLATINUM_THRESHOLD);
+    let spend_to_below_plat = plat.points - (PLATINUM_THRESHOLD - 1);
+    let remaining_plat = s
+        .client
+        .redeem(&s.merchant, &s.customer, &spend_to_below_plat);
+    assert_eq!(remaining_plat, PLATINUM_THRESHOLD - 1);
+    let after_plat = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(after_plat.tier, Tier::Platinum);
+    assert_eq!(after_plat.to_next_tier, 0);
 }

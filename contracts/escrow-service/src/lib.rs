@@ -132,6 +132,7 @@ pub enum EscrowError {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EscrowStatus {
     Funded,
+    PartiallyReleased,
     Disputed,
     Released,
     Refunded,
@@ -517,9 +518,31 @@ impl EscrowService {
         let status = if amount == escrow.remaining() {
             EscrowStatus::Released
         } else {
-            EscrowStatus::Funded
+            EscrowStatus::PartiallyReleased
         };
         Self::payout(&env, &mut escrow, amount, 0, status);
+        Ok(escrow.remaining())
+    }
+
+    /// Alias for releasing a partial escrow amount to the seller while keeping
+    /// the remaining balance locked under `EscrowStatus::PartiallyReleased`.
+    pub fn partial_release(env: Env, escrow_id: u64, amount: i128) -> Result<i128, EscrowError> {
+        Self::release_partial(env, escrow_id, amount)
+    }
+
+    /// Seller refunds part of an open escrow to the buyer (e.g., partial item return).
+    pub fn partial_refund(env: Env, escrow_id: u64, amount: i128) -> Result<i128, EscrowError> {
+        let mut escrow = Self::funded(&env, escrow_id)?;
+        escrow.seller.require_auth();
+        if amount <= 0 || amount > escrow.remaining() {
+            return Err(EscrowError::InvalidAmount);
+        }
+        let status = if amount == escrow.remaining() {
+            EscrowStatus::Refunded
+        } else {
+            EscrowStatus::PartiallyReleased
+        };
+        Self::payout(&env, &mut escrow, 0, amount, status);
         Ok(escrow.remaining())
     }
 
@@ -635,7 +658,10 @@ impl EscrowService {
         let mut cancelled = 0;
         for id in ids.iter() {
             if let Ok(mut escrow) = Self::load(&env, id) {
-                if matches!(escrow.status, EscrowStatus::Funded | EscrowStatus::Disputed) {
+                if matches!(
+                    escrow.status,
+                    EscrowStatus::Funded | EscrowStatus::PartiallyReleased | EscrowStatus::Disputed
+                ) {
                     let amount = escrow.remaining();
                     Self::payout(&env, &mut escrow, 0, amount, EscrowStatus::Refunded);
                     cancelled += 1;
@@ -668,11 +694,12 @@ impl EscrowService {
         // dispute any time while funded, to get a ruling sooner than
         // release_at (e.g. a buyer blocking a partial release).
         let window_open = match role {
-            PartyRole::Buyer => now
-                <= escrow
+            PartyRole::Buyer => {
+                now <= escrow
                     .release_at
                     .checked_add(SETTLEMENT_GRACE_PERIOD)
-                    .ok_or(EscrowError::Overflow)?,
+                    .ok_or(EscrowError::Overflow)?
+            }
             PartyRole::Seller => true,
         };
         if !window_open {
@@ -689,7 +716,9 @@ impl EscrowService {
             .checked_add(Self::seconds_to_ledgers(escrow.arbitration_window)?)
             .ok_or(EscrowError::Overflow)?;
         let deadline_key = DataKey::DisputeDeadlineLedger(id);
-        env.storage().persistent().set(&deadline_key, &deadline_ledger);
+        env.storage()
+            .persistent()
+            .set(&deadline_key, &deadline_ledger);
         extend_persistent(&env, &deadline_key);
         escrow.status = EscrowStatus::Disputed;
         Self::save(&env, &escrow);
@@ -772,12 +801,18 @@ impl EscrowService {
         Self::admin(&env)?.require_auth();
         let version = Self::migrate_storage(&env)?;
         env.deployer().update_current_contract_wasm(wasm_hash);
-        ContractUpgraded { schema_version: version }.publish(&env);
+        ContractUpgraded {
+            schema_version: version,
+        }
+        .publish(&env);
         Ok(())
     }
 
     pub fn schema_version(env: Env) -> u32 {
-        env.storage().instance().get(&DataKey::SchemaVersion).unwrap_or(0)
+        env.storage()
+            .instance()
+            .get(&DataKey::SchemaVersion)
+            .unwrap_or(0)
     }
 
     pub fn pause(env: Env) -> Result<(), EscrowError> {
@@ -797,14 +832,19 @@ impl EscrowService {
         if seconds < MIN_ESCROW_LOCK_PERIOD {
             return Err(EscrowError::InvalidSchedule);
         }
-        env.storage().instance().set(&DataKey::MinLockPeriod, &seconds);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinLockPeriod, &seconds);
         extend_instance(&env);
         EscrowLockPeriodChanged { seconds }.publish(&env);
         Ok(())
     }
 
     pub fn min_lock_period(env: Env) -> u64 {
-        env.storage().instance().get(&DataKey::MinLockPeriod).unwrap_or(MIN_ESCROW_LOCK_PERIOD)
+        env.storage()
+            .instance()
+            .get(&DataKey::MinLockPeriod)
+            .unwrap_or(MIN_ESCROW_LOCK_PERIOD)
     }
 
     pub fn get_escrow(env: Env, id: u64) -> Result<Escrow, EscrowError> {
@@ -831,14 +871,24 @@ impl EscrowService {
     // ---------------------------------------------------------------------
 
     fn migrate_storage(env: &Env) -> Result<u32, EscrowError> {
-        let from: u32 = env.storage().instance().get(&DataKey::SchemaVersion).unwrap_or(0);
+        let from: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::SchemaVersion)
+            .unwrap_or(0);
         if from > CURRENT_SCHEMA_VERSION {
             return Err(EscrowError::UnsupportedSchemaVersion);
         }
         if from < CURRENT_SCHEMA_VERSION {
-            env.storage().instance().set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
+            env.storage()
+                .instance()
+                .set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
             extend_instance(env);
-            StorageMigrated { from_version: from, to_version: CURRENT_SCHEMA_VERSION }.publish(env);
+            StorageMigrated {
+                from_version: from,
+                to_version: CURRENT_SCHEMA_VERSION,
+            }
+            .publish(env);
         }
         Ok(CURRENT_SCHEMA_VERSION)
     }
@@ -851,11 +901,7 @@ impl EscrowService {
         u32::try_from(ledgers).map_err(|_| EscrowError::Overflow)
     }
 
-    fn dispute_deadline_passed(
-        env: &Env,
-        id: u64,
-        dispute: &Dispute,
-    ) -> Result<bool, EscrowError> {
+    fn dispute_deadline_passed(env: &Env, id: u64, dispute: &Dispute) -> Result<bool, EscrowError> {
         let key = DataKey::DisputeDeadlineLedger(id);
         if let Some(deadline_ledger) = env.storage().persistent().get::<_, u32>(&key) {
             extend_persistent(env, &key);
@@ -1003,8 +1049,13 @@ impl EscrowService {
         escrow.refunded += to_buyer;
         escrow.status = status;
         Self::save(env, escrow);
-        if status != EscrowStatus::Funded {
-            env.storage().persistent().remove(&DataKey::LockUntil(escrow.id));
+        if !matches!(
+            status,
+            EscrowStatus::Funded | EscrowStatus::PartiallyReleased
+        ) {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::LockUntil(escrow.id));
         }
         FundsReleased {
             id: escrow.id,
@@ -1048,7 +1099,10 @@ impl EscrowService {
 
     fn funded(env: &Env, id: u64) -> Result<Escrow, EscrowError> {
         let escrow = Self::load(env, id)?;
-        if escrow.status != EscrowStatus::Funded {
+        if !matches!(
+            escrow.status,
+            EscrowStatus::Funded | EscrowStatus::PartiallyReleased
+        ) {
             return Err(EscrowError::InvalidStatus);
         }
         Ok(escrow)

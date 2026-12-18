@@ -8,6 +8,7 @@ members = [
     "contracts/treasury",
     "contracts/escrow-service",
     "contracts/payment-stream",
+    "tests/integration",
 ]
 
 [workspace.package]
