@@ -280,3 +280,100 @@ fn vault_limits_and_validation() {
         Err(Ok(TreasuryError::TooManyVaults))
     );
 }
+
+#[test]
+fn withdrawal_exceeding_balance_fails() {
+    let w = world();
+    pass(&w, Action::ApproveVault(w.vault.clone())).unwrap();
+    pass(
+        &w,
+        Action::VaultDeposit(w.vault.clone(), w.asset.clone(), 400),
+    )
+    .unwrap();
+
+    // Direct treasury withdrawal exceeding liquid balance (600 remaining) fails.
+    let to = Address::generate(&w.env);
+    let withdraw_id = w.t.propose(
+        &w.a,
+        &Action::Withdraw(w.asset.clone(), to, 601),
+        &String::from_str(&w.env, "overdraw"),
+    );
+    w.t.approve(&w.b, &withdraw_id);
+    w.env
+        .ledger()
+        .set_timestamp(w.env.ledger().timestamp() + FUND_MOVEMENT_TIMELOCK_SECS);
+    assert_eq!(
+        w.t.try_execute(&withdraw_id),
+        Err(Ok(TreasuryError::InsufficientBalance))
+    );
+    assert_eq!(w.t.balance(&w.asset), 600);
+
+    // Vault redemption exceeding held shares (400 shares) reverts atomically.
+    assert!(pass(&w, Action::VaultWithdraw(w.vault.clone(), 401)).is_err());
+    assert_eq!(w.t.vault_shares(&w.vault), 400);
+    assert_eq!(w.t.balance(&w.asset), 600);
+}
+
+#[test]
+fn unauthorized_withdrawal_fails() {
+    let w = world();
+    pass(&w, Action::ApproveVault(w.vault.clone())).unwrap();
+    pass(
+        &w,
+        Action::VaultDeposit(w.vault.clone(), w.asset.clone(), 200),
+    )
+    .unwrap();
+
+    let outsider = Address::generate(&w.env);
+    assert_eq!(
+        w.t.try_propose(
+            &outsider,
+            &Action::VaultWithdraw(w.vault.clone(), 100),
+            &String::from_str(&w.env, "unauth")
+        ),
+        Err(Ok(TreasuryError::NotSigner))
+    );
+
+    // Only one of two required signers approved; execution must fail.
+    let prop_id = w.t.propose(
+        &w.a,
+        &Action::VaultWithdraw(w.vault.clone(), 100),
+        &String::from_str(&w.env, "needs quorum"),
+    );
+    assert_eq!(
+        w.t.try_execute(&prop_id),
+        Err(Ok(TreasuryError::NotEnoughApprovals))
+    );
+    assert_eq!(w.t.vault_shares(&w.vault), 200);
+}
+
+#[test]
+fn withdrawal_below_minimum_fails() {
+    let w = world();
+    pass(&w, Action::ApproveVault(w.vault.clone())).unwrap();
+
+    assert_eq!(
+        w.t.try_propose(
+            &w.a,
+            &Action::VaultWithdraw(w.vault.clone(), 0),
+            &String::from_str(&w.env, "zero shares")
+        ),
+        Err(Ok(TreasuryError::InvalidAmount))
+    );
+    assert_eq!(
+        w.t.try_propose(
+            &w.a,
+            &Action::VaultWithdraw(w.vault.clone(), -5),
+            &String::from_str(&w.env, "negative shares")
+        ),
+        Err(Ok(TreasuryError::InvalidAmount))
+    );
+    assert_eq!(
+        w.t.try_propose(
+            &w.a,
+            &Action::Withdraw(w.asset.clone(), Address::generate(&w.env), 0),
+            &String::from_str(&w.env, "zero withdraw")
+        ),
+        Err(Ok(TreasuryError::InvalidAmount))
+    );
+}

@@ -106,6 +106,40 @@ fn zero_fee_skips_treasury_transfer() {
 }
 
 #[test]
+fn zero_fee_end_to_end_payment_quote_and_refund_leave_treasury_at_zero() {
+    let s = setup(0);
+    let amount = 250 * UNIT;
+    let (quoted_fee, quoted_net) = s.pp.quote(&amount);
+    assert_eq!(quoted_fee, 0);
+    assert_eq!(quoted_net, amount);
+
+    let id = s.pp.pay(
+        &s.payer,
+        &s.merchant,
+        &s.asset,
+        &amount,
+        &order(&s.env, "ZERO-E2E"),
+    );
+    let payment = s.pp.get_payment(&id);
+    assert_eq!(payment.fee, 0);
+    assert_eq!(payment.amount, amount);
+    assert_eq!(s.token.balance(&s.settlement), amount);
+    assert_eq!(s.token.balance(&s.treasury), 0);
+    assert_eq!(s.token.balance(&s.payer), 750 * UNIT);
+
+    let refunded = s.pp.refund(
+        &id,
+        &amount,
+        &String::from_str(&s.env, "full zero-fee refund"),
+    );
+    assert_eq!(refunded, amount);
+    assert_eq!(s.pp.get_payment(&id).status, PaymentStatus::Refunded);
+    assert_eq!(s.token.balance(&s.settlement), 0);
+    assert_eq!(s.token.balance(&s.treasury), 0);
+    assert_eq!(s.token.balance(&s.payer), 1_000 * UNIT);
+}
+
+#[test]
 fn duplicate_order_ref_is_rejected() {
     let s = setup(100);
     s.pp.pay(
@@ -721,6 +755,8 @@ fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     assert!(!s
         .env
         .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
+ fix/emwulrd-processor-treasury-loyalty-stream-tests
+
  fix/meloball9993-star-integration-loyalty-memo-escrow
 
  fix/edevlopa-escrow-allowance-loyalty-merchant
@@ -774,6 +810,7 @@ mod fee_invariants {
         }
     }
 
+ main
  main
  main
  main
