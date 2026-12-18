@@ -85,8 +85,7 @@ fn merchant_can_freeze_and_unfreeze_customer_redemptions() {
 
     s.client.freeze_account(&s.merchant, &s.customer);
     assert_eq!(
-        s.client
-            .try_redeem(&s.merchant, &s.customer, &1),
+        s.client.try_redeem(&s.merchant, &s.customer, &1),
         Err(Ok(LoyaltyError::AccountFrozen))
     );
 
@@ -112,13 +111,11 @@ fn merchant_can_correct_spendable_points_without_changing_lifetime() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &(100 * UNIT));
 
     assert_eq!(
-        s.client
-            .correct_points(&s.merchant, &s.customer, &250),
+        s.client.correct_points(&s.merchant, &s.customer, &250),
         1_250
     );
     assert_eq!(
-        s.client
-            .correct_points(&s.merchant, &s.customer, &-100),
+        s.client.correct_points(&s.merchant, &s.customer, &-100),
         1_150
     );
 
@@ -135,14 +132,53 @@ fn point_correction_rejects_zero_and_overdrafts() {
         .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
 
     assert_eq!(
-        s.client
-            .try_correct_points(&s.merchant, &s.customer, &0),
+        s.client.try_correct_points(&s.merchant, &s.customer, &0),
         Err(Ok(LoyaltyError::InvalidAmount))
     );
     assert_eq!(
-        s.client
-            .try_correct_points(&s.merchant, &s.customer, &-11),
+        s.client.try_correct_points(&s.merchant, &s.customer, &-11),
         Err(Ok(LoyaltyError::InsufficientPoints))
+    );
+}
+
+#[test]
+fn stress_test_high_point_volumes_and_many_accruals_and_merchants() {
+    let s = setup();
+
+    // 1) Half-max i128 spend returns clean Overflow without panicking.
+    assert_eq!(
+        s.client
+            .try_accrue(&s.merchant, &s.merchant, &s.customer, &(i128::MAX / 2)),
+        Err(Ok(LoyaltyError::Overflow))
+    );
+
+    // 2) 110 sequential accruals on one customer climb cleanly to Platinum.
+    let mut expected_total: u64 = 0;
+    for _ in 0..110 {
+        let earned = s
+            .client
+            .accrue(&s.merchant, &s.merchant, &s.customer, &(25 * UNIT));
+        assert!(earned >= 250);
+        expected_total = expected_total.checked_add(earned).unwrap();
+    }
+    let view = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(view.points, expected_total);
+    assert_eq!(view.lifetime, expected_total);
+    assert_eq!(view.tier, Tier::Platinum);
+    assert_eq!(view.to_next_tier, 0);
+
+    // 3) 55 independent merchants enrolled for the same customer stay isolated.
+    for i in 1..=55u64 {
+        let m = Address::generate(&s.env);
+        s.client.enroll(&m, &10, &7);
+        let pts = s.client.accrue(&m, &m, &s.customer, &((i as i128) * UNIT));
+        assert_eq!(pts, i * 10);
+        assert_eq!(s.client.get_account(&m, &s.customer).points, i * 10);
+    }
+    // Original merchant account balance remains unchanged.
+    assert_eq!(
+        s.client.get_account(&s.merchant, &s.customer).points,
+        expected_total
     );
 }
 

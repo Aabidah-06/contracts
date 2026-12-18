@@ -222,6 +222,102 @@ fn creation_validation() {
 }
 
 #[test]
+fn stream_lifecycle_emits_ordered_events() {
+    use soroban_sdk::{testutils::Events, Event};
+
+    let s = setup();
+    let start = T0 + MIN_DURATION;
+    let end = start + 1_000;
+    let id =
+        s.c.create(&s.payer, &s.recipient, &s.asset, &1_000, &start, &end);
+
+    let after_create = s.env.events().all().filter_by_contract(&s.c.address);
+    assert_eq!(after_create.events().len(), 1);
+    assert_eq!(
+        after_create.events().first().unwrap(),
+        &StreamCreated {
+            id,
+            recipient: s.recipient.clone(),
+            payer: s.payer.clone(),
+            deposit: 1_000,
+            start,
+            end,
+        }
+        .to_xdr(&s.env, &s.c.address)
+    );
+
+    // Mid-stream withdrawal emits StreamWithdrawn.
+    at(&s, start + 400);
+    let partial = s.c.withdraw(&id);
+    assert_eq!(partial, 400);
+    let after_withdraw = s.env.events().all().filter_by_contract(&s.c.address);
+    assert_eq!(after_withdraw.events().len(), 1);
+    assert_eq!(
+        after_withdraw.events().last().unwrap(),
+        &StreamWithdrawn {
+            id,
+            amount: 400,
+            total_withdrawn: 400,
+        }
+        .to_xdr(&s.env, &s.c.address)
+    );
+
+    // Completion withdrawal at end emits final StreamWithdrawn.
+    at(&s, end);
+    let rest = s.c.withdraw(&id);
+    assert_eq!(rest, 600);
+    let after_complete = s.env.events().all().filter_by_contract(&s.c.address);
+    assert_eq!(after_complete.events().len(), 1);
+    assert_eq!(
+        after_complete.events().last().unwrap(),
+        &StreamWithdrawn {
+            id,
+            amount: 600,
+            total_withdrawn: 1_000,
+        }
+        .to_xdr(&s.env, &s.c.address)
+    );
+
+    // Second stream creation and cancellation emit StreamCreated then StreamCancelled.
+    at(&s, end + 100);
+    let start2 = end + 100 + MIN_DURATION;
+    let end2 = start2 + 1_000;
+    let id2 =
+        s.c.create(&s.payer, &s.recipient, &s.asset, &1_000, &start2, &end2);
+    let after_create2 = s.env.events().all().filter_by_contract(&s.c.address);
+    assert_eq!(after_create2.events().len(), 1);
+    assert_eq!(
+        after_create2.events().first().unwrap(),
+        &StreamCreated {
+            id: id2,
+            recipient: s.recipient.clone(),
+            payer: s.payer.clone(),
+            deposit: 1_000,
+            start: start2,
+            end: end2,
+        }
+        .to_xdr(&s.env, &s.c.address)
+    );
+
+    at(&s, start2 + 250);
+    let (to_rec, to_pay) = s.c.cancel(&s.payer, &id2);
+    assert_eq!((to_rec, to_pay), (250, 750));
+
+    let after_cancel = s.env.events().all().filter_by_contract(&s.c.address);
+    assert_eq!(after_cancel.events().len(), 1);
+    assert_eq!(
+        after_cancel.events().first().unwrap(),
+        &StreamCancelled {
+            id: id2,
+            by: s.payer.clone(),
+            to_recipient: 250,
+            to_payer: 750,
+        }
+        .to_xdr(&s.env, &s.c.address)
+    );
+}
+
+#[test]
 fn admin_can_be_transferred() {
     let s = setup();
     let new_admin = Address::generate(&s.env);
