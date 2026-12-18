@@ -299,6 +299,56 @@ fn payment_ids_are_hashed_not_sequential() {
 }
 
 #[test]
+fn auth_frame_rejects_unauthenticated_fee_update_and_allows_admin() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    let registry_id = env.register(MerchantRegistry, ());
+    let treasury = Address::generate(&env);
+    let pp_id = env.register(PaymentProcessor, ());
+    let pp = PaymentProcessorClient::new(&env, &pp_id);
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "initialize",
+            args: (admin.clone(), registry_id.clone(), treasury.clone(), 100u32).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    pp.initialize(&admin, &registry_id, &treasury, &100);
+
+    env.mock_auths(&[MockAuth {
+        address: &outsider,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "set_fee_bps",
+            args: (200u32,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(pp.try_set_fee_bps(&200).is_err());
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &pp_id,
+            fn_name: "set_fee_bps",
+            args: (200u32,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    pp.set_fee_bps(&200);
+    assert_eq!(pp.get_config().fee_bps, 200);
+}
+
+#[test]
 fn every_sale_and_refund_emits_a_compliance_record() {
     let s = setup(250);
     let id = s.pp.pay(
@@ -569,6 +619,7 @@ fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     assert!(!s
         .env
         .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
+ fix/emdevelopa-escrow-stream-processor
 }
 
 mod fee_invariants {
@@ -616,4 +667,6 @@ mod fee_invariants {
             prop_assert!(fee <= amount);
         }
     }
+
+ main
 }

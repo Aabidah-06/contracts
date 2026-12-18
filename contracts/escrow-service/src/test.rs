@@ -322,6 +322,43 @@ fn pay_direct_bypasses_escrow_when_both_parties_agree() {
 }
 
 #[test]
+fn auth_frame_rejects_missing_auth_and_accepts_signed_admin() {
+    use soroban_sdk::{
+        testutils::{MockAuth, MockAuthInvoke},
+        IntoVal,
+    };
+
+    let env = Env::default();
+    let id = env.register(EscrowService, ());
+    let client = EscrowServiceClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let attacker = Address::generate(&env);
+
+    // Forged signer attempting initialize must fail without mock_all_auths.
+    env.mock_auths(&[MockAuth {
+        address: &attacker,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "initialize",
+            args: (admin.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(client.try_initialize(&admin).is_err());
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &id,
+            fn_name: "initialize",
+            args: (admin.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.initialize(&admin);
+}
+
+#[test]
 fn pay_direct_validates_inputs_and_respects_pause() {
     let s = setup();
     assert_eq!(
@@ -360,8 +397,12 @@ fn lock_has_a_floor_and_is_snapshotted_at_funding() {
             &s.asset,
             &1_000,
             &(now + lock - 1),
+ fix/emdevelopa-escrow-stream-processor
             &DAY,
             &(now + lock + 10 * DAY),
+
+            &DAY
+ main
         ),
         Err(Ok(EscrowError::InvalidSchedule))
     );
@@ -374,7 +415,10 @@ fn lock_has_a_floor_and_is_snapshotted_at_funding() {
         &1_000,
         &(now + lock),
         &DAY,
+ fix/emdevelopa-escrow-stream-processor
         &(now + lock + 10 * DAY),
+
+main
     );
     c.set_min_lock_period(&MIN_ESCROW_LOCK_PERIOD);
     s.env.ledger().with_mut(|l| l.timestamp += lock - 1);
@@ -404,7 +448,10 @@ fn each_escrow_pays_out_its_original_funding_asset() {
         &2_000,
         &(now + DAY),
         &DAY,
+ fix/emdevelopa-escrow-stream-processor
         &(now + 10 * DAY),
+
+ main
     );
     s.env
         .ledger()
