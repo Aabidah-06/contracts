@@ -162,6 +162,55 @@ fn future_start_accrues_nothing_until_it_begins() {
 }
 
 #[test]
+fn claim_at_start_returns_zero() {
+    let s = setup();
+    let start = T0 + MIN_DURATION;
+    let end = start + 1_000;
+    let id =
+        s.c.create(&s.payer, &s.recipient, &s.asset, &1_000, &start, &end);
+
+    at(&s, start);
+    assert_eq!(s.c.available(&id), 0);
+    assert_eq!(
+        s.c.try_withdraw(&id),
+        Err(Ok(StreamError::NothingToWithdraw))
+    );
+    assert_eq!(s.token.balance(&s.recipient), 0);
+}
+
+#[test]
+fn claim_at_end_returns_total() {
+    let s = setup();
+    let start = T0 + MIN_DURATION;
+    let end = start + 1_000;
+    let id =
+        s.c.create(&s.payer, &s.recipient, &s.asset, &1_000, &start, &end);
+
+    at(&s, end);
+    assert_eq!(s.c.available(&id), 1_000);
+    let claimed = s.c.withdraw(&id);
+    assert_eq!(claimed, 1_000);
+    assert_eq!(s.token.balance(&s.recipient), 1_000);
+    assert_eq!(s.c.get_stream(&id).status, StreamStatus::Settled);
+}
+
+#[test]
+fn claim_past_end_returns_total() {
+    let s = setup();
+    let start = T0 + MIN_DURATION;
+    let end = start + 1_000;
+    let id =
+        s.c.create(&s.payer, &s.recipient, &s.asset, &1_000, &start, &end);
+
+    at(&s, end + 1);
+    assert_eq!(s.c.available(&id), 1_000);
+    let claimed = s.c.withdraw(&id);
+    assert_eq!(claimed, 1_000);
+    assert_eq!(s.token.balance(&s.recipient), 1_000);
+    assert_eq!(s.c.get_stream(&id).status, StreamStatus::Settled);
+}
+
+#[test]
 fn creation_validation() {
     let s = setup();
     let c = &s.c;
@@ -320,6 +369,8 @@ fn streamed_never_overflows_silently() {
         start: 0,
         end: 100,
         status: StreamStatus::Active,
+        paused_at: 0,
+        paused_at_ledger: 0,
     };
     assert_eq!(
         PaymentStream::streamed(&stream, 50),
