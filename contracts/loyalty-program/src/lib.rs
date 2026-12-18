@@ -64,6 +64,7 @@ pub enum LoyaltyError {
     AccountFrozen = 13,
     RewardNotFound = 14,
     RewardUnavailable = 15,
+    AccountNotFound = 16,
 }
 
 #[contracttype]
@@ -780,12 +781,18 @@ impl LoyaltyProgram {
         Self::program(&env, &merchant)
     }
 
-    pub fn get_account(env: Env, merchant: Address, customer: Address) -> AccountView {
+    pub fn get_account(
+        env: Env,
+        merchant: Address,
+        customer: Address,
+    ) -> Result<AccountView, LoyaltyError> {
+        let key = DataKey::Account(merchant.clone(), customer.clone());
         let account: Account = env
             .storage()
             .persistent()
-            .get(&DataKey::Account(merchant, customer))
-            .unwrap_or_default();
+            .get(&key)
+            .ok_or(LoyaltyError::AccountNotFound)?;
+        extend_persistent(&env, &key);
         let tier = Tier::for_lifetime(account.lifetime);
         let next = match tier {
             Tier::Bronze => SILVER_THRESHOLD,
@@ -793,14 +800,14 @@ impl LoyaltyProgram {
             Tier::Gold => PLATINUM_THRESHOLD,
             Tier::Platinum => account.lifetime,
         };
-        AccountView {
+        Ok(AccountView {
             points: account.points,
             lifetime: account.lifetime,
             tier,
             // Saturate at zero: legacy records can legitimately contain more
             // lifetime points than the current tier threshold.
             to_next_tier: next.saturating_sub(account.lifetime),
-        }
+        })
     }
 
     /// Returns the contract interface version used for upgrade coordination.
@@ -814,7 +821,10 @@ impl LoyaltyProgram {
             Ok(p) if p.active && amount > 0 => p,
             _ => return 0,
         };
-        let tier = Self::get_account(env, merchant, customer).tier;
+        let tier = match Self::get_account(env, merchant, customer) {
+            Ok(view) => view.tier,
+            Err(_) => Tier::Bronze, // Default to Bronze for non-existent accounts
+        };
         points_for(&program, tier, amount).unwrap_or(0)
     }
 
