@@ -133,6 +133,7 @@ pub enum EscrowError {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EscrowStatus {
     Funded,
+    PartiallyReleased,
     Disputed,
     Released,
     Refunded,
@@ -522,9 +523,31 @@ impl EscrowService {
         let status = if amount == escrow.remaining() {
             EscrowStatus::Released
         } else {
-            EscrowStatus::Funded
+            EscrowStatus::PartiallyReleased
         };
         Self::payout(&env, &mut escrow, amount, 0, status);
+        Ok(escrow.remaining())
+    }
+
+    /// Alias for releasing a partial escrow amount to the seller while keeping
+    /// the remaining balance locked under `EscrowStatus::PartiallyReleased`.
+    pub fn partial_release(env: Env, escrow_id: u64, amount: i128) -> Result<i128, EscrowError> {
+        Self::release_partial(env, escrow_id, amount)
+    }
+
+    /// Seller refunds part of an open escrow to the buyer (e.g., partial item return).
+    pub fn partial_refund(env: Env, escrow_id: u64, amount: i128) -> Result<i128, EscrowError> {
+        let mut escrow = Self::funded(&env, escrow_id)?;
+        escrow.seller.require_auth();
+        if amount <= 0 || amount > escrow.remaining() {
+            return Err(EscrowError::InvalidAmount);
+        }
+        let status = if amount == escrow.remaining() {
+            EscrowStatus::Refunded
+        } else {
+            EscrowStatus::PartiallyReleased
+        };
+        Self::payout(&env, &mut escrow, 0, amount, status);
         Ok(escrow.remaining())
     }
 
@@ -640,7 +663,10 @@ impl EscrowService {
         let mut cancelled = 0;
         for id in ids.iter() {
             if let Ok(mut escrow) = Self::load(&env, id) {
-                if matches!(escrow.status, EscrowStatus::Funded | EscrowStatus::Disputed) {
+                if matches!(
+                    escrow.status,
+                    EscrowStatus::Funded | EscrowStatus::PartiallyReleased | EscrowStatus::Disputed
+                ) {
                     let amount = escrow.remaining();
                     Self::payout(&env, &mut escrow, 0, amount, EscrowStatus::Refunded);
                     cancelled += 1;
@@ -1035,7 +1061,14 @@ impl EscrowService {
         escrow.refunded += to_buyer;
         escrow.status = status;
         Self::save(env, escrow);
+ fix/meloball9993-star-integration-loyalty-memo-escrow
+        if !matches!(
+            status,
+            EscrowStatus::Funded | EscrowStatus::PartiallyReleased
+        ) {
+
         if status != EscrowStatus::Funded {
+ main
             env.storage()
                 .persistent()
                 .remove(&DataKey::LockUntil(escrow.id));
@@ -1060,7 +1093,10 @@ impl EscrowService {
 
     fn funded(env: &Env, id: u64) -> Result<Escrow, EscrowError> {
         let escrow = Self::load(env, id)?;
-        if escrow.status != EscrowStatus::Funded {
+        if !matches!(
+            escrow.status,
+            EscrowStatus::Funded | EscrowStatus::PartiallyReleased
+        ) {
             return Err(EscrowError::InvalidStatus);
         }
         Ok(escrow)

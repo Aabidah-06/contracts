@@ -147,6 +147,68 @@ fn inactive_merchant_or_unlisted_asset_is_rejected() {
 }
 
 #[test]
+fn pay_with_memo_stores_memo_emits_event_and_queries_receipts() {
+    use soroban_sdk::Bytes;
+
+    let s = setup(100);
+    let memo = Bytes::from_slice(&s.env, b"POS-RCPT-2026-0001");
+    let too_long = Bytes::from_slice(&s.env, &[b'm'; MAX_MEMO_LEN as usize + 1]);
+
+    assert_eq!(
+        s.pp.try_pay_with_memo(
+            &s.payer,
+            &s.merchant,
+            &s.asset,
+            &(10 * UNIT),
+            &order(&s.env, "M-BAD"),
+            &Some(too_long),
+        ),
+        Err(Ok(PaymentError::InvalidMemo))
+    );
+
+    let id1 = s.pp.pay_with_memo(
+        &s.payer,
+        &s.merchant,
+        &s.asset,
+        &(10 * UNIT),
+        &order(&s.env, "M-1"),
+        &Some(memo.clone()),
+    );
+    let settled_event = PaymentSettled {
+        status: symbol_short!("settled"),
+        merchant: s.merchant.clone(),
+        payment_id: id1,
+        payer: s.payer.clone(),
+        asset: s.asset.clone(),
+        amount: 10 * UNIT,
+        fee: UNIT / 10,
+        order_ref: order(&s.env, "M-1"),
+        memo: Some(memo.clone()),
+        version: EVENT_SCHEMA_VERSION,
+    };
+    let emitted = s.env.events().all().filter_by_contract(&s.pp.address);
+    assert!(emitted
+        .events()
+        .contains(&settled_event.to_xdr(&s.env, &s.pp.address)));
+
+    let payment = s.pp.get_payment(&id1);
+    assert_eq!(payment.memo, Some(memo.clone()));
+
+    let id2 = s.pp.pay_with_memo(
+        &s.payer,
+        &s.merchant,
+        &s.asset,
+        &(20 * UNIT),
+        &order(&s.env, "M-2"),
+        &Some(memo.clone()),
+    );
+    let matched = s.pp.payments_by_memo(&memo);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched.get(0).unwrap().id, id1);
+    assert_eq!(matched.get(1).unwrap().id, id2);
+}
+
+#[test]
 fn partial_then_full_refund() {
     let s = setup(0);
     let id = s.pp.pay(
@@ -659,6 +721,8 @@ fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     assert!(!s
         .env
         .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
+ fix/meloball9993-star-integration-loyalty-memo-escrow
+
  fix/edevlopa-escrow-allowance-loyalty-merchant
 
  fix/emdevelopa-escrow-stream-processor
@@ -710,6 +774,7 @@ mod fee_invariants {
         }
     }
 
+ main
  main
  main
 }
