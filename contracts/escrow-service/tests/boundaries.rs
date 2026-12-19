@@ -271,3 +271,36 @@ fn release_attempted_during_active_dispute_fails_until_resolved() {
     assert_eq!(w.token.balance(&w.buyer), 400);
     assert_eq!(w.token.balance(&w.seller), 600);
 }
+
+#[test]
+fn release_deadline_must_be_in_the_future_beyond_minimum_duration() {
+    let w = world(3_000);
+
+    assert_eq!(
+        w.escrow.try_create(
+            &w.buyer,
+            &w.seller,
+            &w.arbiter,
+            &w.asset,
+            &1_000,
+            &(START + 299),
+            &MIN_ARBITRATION_WINDOW,
+            &(START + 33 * DAY),
+        ),
+        Err(Ok(EscrowError::InvalidSchedule))
+    );
+
+    assert!(w
+        .escrow
+        .try_create(
+            &w.buyer,
+            &w.seller,
+            &w.arbiter,
+            &w.asset,
+            &1_000,
+            &(START + 300),
+            &MIN_ARBITRATION_WINDOW,
+            &(START + 33 * DAY),
+        )
+        .is_ok());
+}

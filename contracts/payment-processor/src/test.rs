@@ -11,6 +11,10 @@ use soroban_sdk::{
 
 const UNIT: i128 = 10_000_000;
 
+fn unit_for(token: &token::Client) -> i128 {
+    10_i128.pow(token.decimals() as u32)
+}
+
 struct Setup<'a> {
     env: Env,
     pp: PaymentProcessorClient<'a>,
@@ -35,7 +39,10 @@ fn setup(fee_bps: u32) -> Setup<'static> {
 
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     let asset = sac.address();
-    StellarAssetClient::new(&env, &asset).mint(&payer, &(1_000 * UNIT));
+    let token = token::Client::new(&env, &asset);
+    let unit = unit_for(&token);
+    assert_eq!(unit, UNIT, "test token decimals differ from test amounts");
+    StellarAssetClient::new(&env, &asset).mint(&payer, &(1_000 * unit));
 
     let registry_id = env.register(MerchantRegistry, ());
     let registry = MerchantRegistryClient::new(&env, &registry_id);
@@ -53,15 +60,15 @@ fn setup(fee_bps: u32) -> Setup<'static> {
     pp.initialize(&admin, &registry_id, &treasury, &fee_bps);
 
     Setup {
-        token: token::Client::new(&env, &asset),
+        env,
         pp,
         registry,
+        token,
         asset,
         treasury,
         merchant,
         settlement,
         payer,
-        env,
     }
 }
 
@@ -76,19 +83,19 @@ fn payment_splits_fee_to_treasury_and_net_to_settlement() {
         &s.payer,
         &s.merchant,
         &s.asset,
-        &(100 * UNIT),
+        &(100 * 10_000_000),
         &order(&s.env, "ORD-1001"),
     );
     assert_eq!(s.pp.payment_count(), 1);
 
-    assert_eq!(s.token.balance(&s.settlement), 975 * UNIT / 10);
-    assert_eq!(s.token.balance(&s.treasury), 25 * UNIT / 10);
-    assert_eq!(s.token.balance(&s.payer), 900 * UNIT);
+    assert_eq!(s.token.balance(&s.settlement), 975 * 10_000_000 / 10);
+    assert_eq!(s.token.balance(&s.treasury), 25 * 10_000_000 / 10);
+    assert_eq!(s.token.balance(&s.payer), 900 * 10_000_000);
     // The processor never custodies funds.
     assert_eq!(s.token.balance(&s.pp.address), 0);
 
     let p = s.pp.get_payment(&id);
-    assert_eq!(p.fee, 25 * UNIT / 10);
+    assert_eq!(p.fee, 25 * 10_000_000 / 10);
     assert_eq!(p.status, PaymentStatus::Completed);
     assert_eq!(
         s.pp.payment_for_order(&s.merchant, &order(&s.env, "ORD-1001"))
@@ -755,13 +762,6 @@ fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     assert!(!s
         .env
         .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
- fix/emwulrd-processor-treasury-loyalty-stream-tests
-
- fix/meloball9993-star-integration-loyalty-memo-escrow
-
- fix/edevlopa-escrow-allowance-loyalty-merchant
-
- fix/emdevelopa-escrow-stream-processor
 }
 
 mod fee_invariants {
@@ -809,9 +809,4 @@ mod fee_invariants {
             prop_assert!(fee <= amount);
         }
     }
-
- main
- main
- main
- main
 }
