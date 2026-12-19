@@ -556,6 +556,11 @@ impl EscrowService {
         Ok(escrow.remaining())
     }
 
+    /// Alias for [`Self::release_partial`]: releases `amount` of a funded or
+    /// partially released escrow, transitioning it to `PartiallyReleased` until
+    /// the remaining balance reaches zero.
+    pub fn partial_release(env: Env, id: u64, amount: i128) -> Result<i128, EscrowError> {
+        Self::release_partial(env, id, amount)
     /// Alias for releasing a partial escrow amount to the seller while keeping
     /// the remaining balance locked under `EscrowStatus::PartiallyReleased`.
     pub fn partial_release(env: Env, escrow_id: u64, amount: i128) -> Result<i128, EscrowError> {
@@ -1108,7 +1113,7 @@ impl EscrowService {
         escrow.refunded += to_buyer;
         escrow.status = status;
         Self::save(env, escrow);
-        if status != EscrowStatus::Funded {
+        if !matches!(status, EscrowStatus::Funded | EscrowStatus::PartiallyReleased) {
             env.storage()
                 .persistent()
                 .remove(&DataKey::LockUntil(escrow.id));

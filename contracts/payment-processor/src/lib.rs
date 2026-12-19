@@ -87,6 +87,7 @@ use shared::{
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
+    symbol_short, token, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol, Vec,
     symbol_short, token, xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol,
     Vec,
 };
@@ -96,6 +97,8 @@ use soroban_sdk::{
 /// fee-free transactions, so zero is only possible by initializing with it.
 pub const MIN_FEE_BPS: u32 = 1;
 pub const MAX_ORDER_REF_LEN: u32 = 64;
+/// Maximum Stellar memo length in bytes (matches XDR memo text/hash limit).
+pub const MAX_MEMO_LEN: u32 = 28;
 /// Stellar-compatible maximum memo size in bytes.
 pub const MAX_MEMO_LEN: u32 = 28;
 /// Delay before a scheduled treasury redirect can execute (7 days).
@@ -186,6 +189,8 @@ pub enum PaymentError {
     Unauthorized = 25,
     /// A payment was submitted with a zero amount.
     ZeroAmount = 26,
+    /// Payment memo exceeded `MAX_MEMO_LEN` (28 bytes).
+    InvalidMemo = 27,
     NoPendingTreasuryChange = 27,
     TreasuryChangeNotReady = 28,
     InvalidOracleQuote = 29,
@@ -389,6 +394,7 @@ pub enum DataKey {
     PaymentMetadata(u64),
     Order(Address, String),
     MemoPayments(Bytes),
+    Loyalty,
     Governance,
     ProposalCount,
     Proposal(u64),
@@ -770,6 +776,49 @@ impl PaymentProcessor {
             String::from_str(&env, "payment"),
             memo,
             &Vec::new(&env),
+            None,
+        )
+    }
+
+    /// Settles a sale carrying an optional payment memo (up to 28 bytes) for
+    /// receipt matching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pay_with_memo(
+        env: Env,
+        payer: Address,
+        merchant: Address,
+        asset: Address,
+        amount: i128,
+        order_ref: String,
+        memo: Option<Bytes>,
+    ) -> Result<u64, PaymentError> {
+        if amount <= 0 {
+            return Err(PaymentError::ZeroAmount);
+        }
+        if let Some(ref m) = memo {
+            if m.len() > MAX_MEMO_LEN {
+                return Err(PaymentError::InvalidMemo);
+            }
+        }
+        let config = Self::config(&env)?;
+        if config.paused {
+            return Err(PaymentError::Paused);
+        }
+        payer.require_auth();
+        Self::consume_rate_limit(&env, &config, &payer)?;
+        let settlement = Self::settlement_for(&env, &config, &merchant, &asset)?;
+        Self::settle(
+            &env,
+            &config,
+            &payer,
+            merchant,
+            settlement,
+            &asset,
+            amount,
+            order_ref,
+            String::from_str(&env, "payment"),
+            &Vec::new(&env),
+            memo,
         )
     }
 
@@ -818,6 +867,7 @@ impl PaymentProcessor {
             String::from_str(&env, ""),
             None,
             &Vec::new(&env),
+            None,
         )?;
         delegation.spent = delegation
             .spent
@@ -851,6 +901,28 @@ impl PaymentProcessor {
                     .checked_add(share.bps)
                     .ok_or(PaymentError::Overflow)?;
             }
+            total_bps = total_bps.saturating_add(share.bps);
+        }
+        if total_bps > BPS_DENOMINATOR {
+            return Err(PaymentError::InvalidRoyaltySplit);
+        }
+        payer.require_auth();
+        Self::consume_rate_limit(&env, &config, &payer)?;
+        let settlement = Self::settlement_for(&env, &config, &merchant, &asset)?;
+        Self::settle(
+            &env,
+            &config,
+            &payer,
+            merchant,
+            settlement,
+            &asset,
+            amount,
+            order_ref,
+            String::from_str(&env, ""),
+            &royalties,
+            None,
+        )?;
+        Ok(payment_id)
             if total_bps > BPS_DENOMINATOR {
                 return Err(PaymentError::InvalidRoyaltySplit);
             }
@@ -915,6 +987,7 @@ impl PaymentProcessor {
                     line.category,
                     None,
                     &Vec::new(&env),
+                    None,
                 )?);
             }
             Ok(ids)
@@ -1700,6 +1773,14 @@ impl PaymentProcessor {
         Ok(payment)
     }
 
+    /// Returns all payment IDs recorded with the given `memo`.
+    pub fn payments_by_memo(env: Env, memo: Bytes) -> Vec<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MemoPayments(memo))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
     /// Looks up a payment by the POS order reference. The backend uses this
     /// to confirm an order was paid on-chain.
     pub fn payment_for_order(
@@ -1952,6 +2033,7 @@ impl PaymentProcessor {
         category: String,
         memo: Option<Bytes>,
         royalties: &Vec<RoyaltyShare>,
+        memo: Option<Bytes>,
     ) -> Result<u64, PaymentError> {
         if amount <= 0 {
             return Err(PaymentError::InvalidAmount);
@@ -1969,6 +2051,7 @@ impl PaymentProcessor {
                 return Err(PaymentError::InvalidMemo);
             }
         }
+        if order_ref.is_empty() || order_ref.len() > MAX_ORDER_REF_LEN { return Err(PaymentError::InvalidOrderRef); }
         let order_key = DataKey::Order(merchant.clone(), order_ref.clone());
         if is_entry_valid(env, &order_key) {
             return Err(PaymentError::DuplicateOrder);
@@ -2016,6 +2099,14 @@ impl PaymentProcessor {
             .checked_add(1)
             .ok_or(PaymentError::Overflow)?;
         let payment = Payment {
+            id, payer: payer.clone(), merchant: merchant.clone(), settlement, asset: asset.clone(), amount, fee,
+            refunded: 0, order_ref: order_ref.clone(), memo: memo.clone(), category: category.clone(), loyalty_points,
+            status: PaymentStatus::Completed, created_at: env.ledger().timestamp(), chain_id: env.ledger().network_id(),
+        };
+        Self::save(env, &payment);
+        if let Some(ref m) = memo {
+            let memo_key = DataKey::MemoPayments(m.clone());
+            let mut memo_ids: Vec<u64> = env
             id,
             payer: payer.clone(),
             merchant: merchant.clone(),
@@ -2040,6 +2131,8 @@ impl PaymentProcessor {
                 .persistent()
                 .get(&memo_key)
                 .unwrap_or_else(|| Vec::new(env));
+            memo_ids.push_back(id);
+            env.storage().persistent().set(&memo_key, &memo_ids);
             ids.push_back(id);
             env.storage().persistent().set(&memo_key, &ids);
             extend_persistent(env, &memo_key);
