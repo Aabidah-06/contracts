@@ -1,7 +1,10 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::{testutils::Address as _, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger},
+    Env,
+};
 
 const UNIT: i128 = 10_000_000;
 
@@ -489,4 +492,95 @@ fn tier_downgrade_prevented_at_every_tier_boundary() {
     let after_plat = s.client.get_account(&s.merchant, &s.customer);
     assert_eq!(after_plat.tier, Tier::Platinum);
     assert_eq!(after_plat.to_next_tier, 0);
+}
+
+#[test]
+fn points_and_tier_expire_after_inactivity() {
+    let s = setup();
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(500 * UNIT));
+    assert_eq!(
+        s.client.get_account(&s.merchant, &s.customer).tier,
+        Tier::Gold
+    );
+
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_EXPIRY_PERIOD);
+
+    let expired = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(expired.points, 0);
+    assert_eq!(expired.lifetime, 0);
+    assert_eq!(expired.tier, Tier::Bronze);
+    assert_eq!(expired.to_next_tier, SILVER_THRESHOLD);
+
+    // Expired points cannot be redeemed.
+    assert_eq!(
+        s.client.try_redeem(&s.merchant, &s.customer, &1),
+        Err(Ok(LoyaltyError::InsufficientPoints))
+    );
+
+    // The next purchase starts from Bronze and stores a fresh clock.
+    let earned = s
+        .client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(10 * UNIT));
+    assert_eq!(earned, 100);
+    let after = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(after.points, 100);
+    assert_eq!(after.lifetime, 100);
+    assert_eq!(after.tier, Tier::Bronze);
+}
+
+#[test]
+fn activity_extends_the_expiry_clock() {
+    let s = setup();
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
+
+    let almost_due = DEFAULT_EXPIRY_PERIOD - 10;
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp = almost_due);
+    assert_eq!(s.client.redeem(&s.merchant, &s.customer, &1), 9);
+
+    // One second before a full period after the redemption: still alive.
+    s.env.ledger().with_mut(|l| {
+        l.timestamp = almost_due + DEFAULT_EXPIRY_PERIOD - 1;
+    });
+    assert_eq!(s.client.get_account(&s.merchant, &s.customer).points, 9);
+
+    // Exactly one period after the redemption: expired.
+    s.env.ledger().with_mut(|l| {
+        l.timestamp = almost_due + DEFAULT_EXPIRY_PERIOD;
+    });
+    let expired = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(expired.points, 0);
+    assert_eq!(expired.lifetime, 0);
+}
+
+#[test]
+fn expiry_period_is_configurable_and_can_be_disabled() {
+    let s = setup();
+    assert_eq!(s.client.expiry_period(), DEFAULT_EXPIRY_PERIOD);
+
+    s.client.set_expiry_period(&1_000);
+    assert_eq!(s.client.expiry_period(), 1_000);
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
+
+    s.env.ledger().with_mut(|l| l.timestamp += 999);
+    assert_eq!(s.client.get_account(&s.merchant, &s.customer).points, 10);
+    s.env.ledger().with_mut(|l| l.timestamp += 1);
+    assert_eq!(s.client.get_account(&s.merchant, &s.customer).points, 0);
+
+    // Zero disables expiry entirely.
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
+    s.client.set_expiry_period(&0);
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_EXPIRY_PERIOD * 10);
+    let view = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(view.points, 10);
+    assert_eq!(view.lifetime, 10);
 }
