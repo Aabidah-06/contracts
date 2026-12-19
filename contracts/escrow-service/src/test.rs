@@ -441,16 +441,8 @@ fn lock_has_a_floor_and_is_snapshotted_at_funding() {
             &s.asset,
             &1_000,
             &(now + lock - 1),
- fix/meloball9993-star-integration-loyalty-memo-escrow
-            &DAY
-
- fix/emdevelopa-escrow-stream-processor
             &DAY,
             &(now + lock + 10 * DAY),
-
-            &DAY
- main
- main
         ),
         Err(Ok(EscrowError::InvalidSchedule))
     );
@@ -463,13 +455,7 @@ fn lock_has_a_floor_and_is_snapshotted_at_funding() {
         &1_000,
         &(now + lock),
         &DAY,
- fix/meloball9993-star-integration-loyalty-memo-escrow
-
- fix/emdevelopa-escrow-stream-processor
         &(now + lock + 10 * DAY),
-
-main
- main
     );
     c.set_min_lock_period(&MIN_ESCROW_LOCK_PERIOD);
     s.env.ledger().with_mut(|l| l.timestamp += lock - 1);
@@ -499,13 +485,7 @@ fn each_escrow_pays_out_its_original_funding_asset() {
         &2_000,
         &(now + DAY),
         &DAY,
- fix/meloball9993-star-integration-loyalty-memo-escrow
-
- fix/emdevelopa-escrow-stream-processor
         &(now + 10 * DAY),
-
- main
- main
     );
     s.env
         .ledger()

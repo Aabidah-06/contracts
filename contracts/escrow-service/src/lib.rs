@@ -102,6 +102,9 @@ pub const DEFAULT_ARBITRATION_WINDOW: u64 = 7 * 24 * 60 * 60;
 pub const INSURANCE_PREMIUM_BPS: u32 = 100;
 /// Maximum seller reimbursement for a buyer refund (10% of the escrow amount).
 pub const INSURANCE_COVERAGE_BPS: u32 = 1_000;
+pub const MIN_ESCROW_DURATION: u64 = 60;
+/// Minimum lock period in seconds, derived from ledger close cadence.
+pub const MIN_ESCROW_LOCK_PERIOD_SECONDS: u64 = MIN_ESCROW_DURATION * LEDGER_CLOSE_SECONDS;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -410,6 +413,10 @@ impl EscrowService {
             arbitration_window
         };
         if release_at <= now
+            || release_at
+                < now
+                    .checked_add(MIN_ESCROW_LOCK_PERIOD_SECONDS)
+                    .ok_or(EscrowError::Overflow)?
             || expires_at <= release_at
             || !Self::valid_arbitration_window(arbitration_window)
         {
@@ -1086,14 +1093,7 @@ impl EscrowService {
         escrow.refunded += to_buyer;
         escrow.status = status;
         Self::save(env, escrow);
- fix/meloball9993-star-integration-loyalty-memo-escrow
-        if !matches!(
-            status,
-            EscrowStatus::Funded | EscrowStatus::PartiallyReleased
-        ) {
-
         if status != EscrowStatus::Funded {
- main
             env.storage()
                 .persistent()
                 .remove(&DataKey::LockUntil(escrow.id));

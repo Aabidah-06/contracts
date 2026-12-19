@@ -87,12 +87,8 @@ use shared::{
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
- fix/meloball9993-star-integration-loyalty-memo-escrow
     symbol_short, token, xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol,
     Vec,
-
-    symbol_short, token, Address, BytesN, Env, IntoVal, Map, String, Symbol, Vec,
- main
 };
 
 pub const MAX_ORDER_REF_LEN: u32 = 64;
@@ -976,12 +972,8 @@ impl PaymentProcessor {
             .publish(&env);
             PaymentRefunded {
                 status: symbol_short!("refunded"),
- fix/meloball9993-star-integration-loyalty-memo-escrow
-                merchant: payment.merchant,
-
                 merchant: payment.merchant.clone(),
                 original_payment_id: payment_id,
- main
                 payment_id,
                 amount,
                 total_refunded: total,
