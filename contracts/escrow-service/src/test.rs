@@ -302,6 +302,19 @@ fn creation_validation() {
     assert_eq!(
         c.try_create(
             &s.buyer,
+            &s.seller,
+            &s.arbiter,
+            &s.asset,
+            &-1,
+            &(now + DAY),
+            &DAY,
+            &(now + 10 * DAY),
+        ),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+    assert_eq!(
+        c.try_create(
+            &s.buyer,
             &s.buyer,
             &s.arbiter,
             &s.asset,
@@ -407,6 +420,10 @@ fn pay_direct_validates_inputs_and_respects_pause() {
     let s = setup();
     assert_eq!(
         s.client.try_pay_direct(&s.buyer, &s.seller, &s.asset, &0),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+    assert_eq!(
+        s.client.try_pay_direct(&s.buyer, &s.seller, &s.asset, &-1),
         Err(Ok(EscrowError::InvalidAmount))
     );
     assert_eq!(
