@@ -1,7 +1,10 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::{testutils::Address as _, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger},
+    Env,
+};
 
 const UNIT: i128 = 10_000_000;
 
@@ -203,6 +206,47 @@ fn point_correction_rejects_zero_and_overdrafts() {
     assert_eq!(
         s.client.try_correct_points(&s.merchant, &s.customer, &-11),
         Err(Ok(LoyaltyError::InsufficientPoints))
+    );
+}
+
+#[test]
+fn stress_test_high_point_volumes_and_many_accruals_and_merchants() {
+    let s = setup();
+
+    // 1) Half-max i128 spend returns clean Overflow without panicking.
+    assert_eq!(
+        s.client
+            .try_accrue(&s.merchant, &s.merchant, &s.customer, &(i128::MAX / 2)),
+        Err(Ok(LoyaltyError::Overflow))
+    );
+
+    // 2) 110 sequential accruals on one customer climb cleanly to Platinum.
+    let mut expected_total: u64 = 0;
+    for _ in 0..110 {
+        let earned = s
+            .client
+            .accrue(&s.merchant, &s.merchant, &s.customer, &(25 * UNIT));
+        assert!(earned >= 250);
+        expected_total = expected_total.checked_add(earned).unwrap();
+    }
+    let view = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(view.points, expected_total);
+    assert_eq!(view.lifetime, expected_total);
+    assert_eq!(view.tier, Tier::Platinum);
+    assert_eq!(view.to_next_tier, 0);
+
+    // 3) 55 independent merchants enrolled for the same customer stay isolated.
+    for i in 1..=55u64 {
+        let m = Address::generate(&s.env);
+        s.client.enroll(&m, &10, &7);
+        let pts = s.client.accrue(&m, &m, &s.customer, &((i as i128) * UNIT));
+        assert_eq!(pts, i * 10);
+        assert_eq!(s.client.get_account(&m, &s.customer).points, i * 10);
+    }
+    // Original merchant account balance remains unchanged.
+    assert_eq!(
+        s.client.get_account(&s.merchant, &s.customer).points,
+        expected_total
     );
 }
 
@@ -448,4 +492,171 @@ fn stress_fifty_plus_merchants_per_customer() {
     // Original merchant remains isolated.
     assert_eq!(s.client.get_account(&s.merchant, &s.customer).points, 0);
     assert_eq!(s.client.get_account(&last_merchant, &s.customer).points, 20);
+#[test]
+fn tier_downgrade_prevented_across_all_boundaries() {
+    let s = setup();
+    let cases = [
+        (SILVER_THRESHOLD, Tier::Silver, GOLD_THRESHOLD - SILVER_THRESHOLD),
+        (GOLD_THRESHOLD, Tier::Gold, PLATINUM_THRESHOLD - GOLD_THRESHOLD),
+        (PLATINUM_THRESHOLD, Tier::Platinum, 0),
+    ];
+
+    for (threshold, expected_tier, expected_to_next) in cases {
+        let customer = Address::generate(&s.env);
+        let amount = (threshold as i128 / 10) * UNIT;
+        s.client.accrue(&s.processor, &s.merchant, &customer, &amount);
+
+        let before = s.client.get_account(&s.merchant, &customer);
+        assert_eq!(before.tier, expected_tier);
+        assert_eq!(before.lifetime, threshold);
+
+        // Redeem down to exactly 1 point below the tier threshold.
+        s.client.redeem(&s.merchant, &customer, &1);
+        let after = s.client.get_account(&s.merchant, &customer);
+        assert_eq!(after.points, threshold - 1);
+        assert_eq!(after.lifetime, threshold);
+        assert_eq!(after.tier, expected_tier);
+        assert_eq!(after.to_next_tier, expected_to_next);
+    }
+fn tier_downgrade_prevented_at_every_tier_boundary() {
+    let s = setup();
+
+    // Bronze -> Silver threshold (1,000 lifetime points).
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(100 * UNIT));
+    let silver = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(silver.tier, Tier::Silver);
+    assert_eq!(silver.points, SILVER_THRESHOLD);
+    let remaining_silver = s.client.redeem(&s.merchant, &s.customer, &1);
+    assert_eq!(remaining_silver, SILVER_THRESHOLD - 1);
+    let after_silver = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(after_silver.tier, Tier::Silver);
+    assert_eq!(
+        after_silver.to_next_tier,
+        GOLD_THRESHOLD - after_silver.lifetime
+    );
+
+    // Silver -> Gold threshold (5,000 lifetime points); spend down to 4,999.
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(400 * UNIT));
+    let gold = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(gold.tier, Tier::Gold);
+    assert!(gold.points >= GOLD_THRESHOLD);
+    let spend_to_below_gold = gold.points - (GOLD_THRESHOLD - 1);
+    let remaining_gold = s
+        .client
+        .redeem(&s.merchant, &s.customer, &spend_to_below_gold);
+    assert_eq!(remaining_gold, GOLD_THRESHOLD - 1);
+    let after_gold = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(after_gold.tier, Tier::Gold);
+    assert_eq!(
+        after_gold.to_next_tier,
+        PLATINUM_THRESHOLD - after_gold.lifetime
+    );
+
+    // Gold -> Platinum threshold (20,000 lifetime points); spend down to 19,999.
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(1_500 * UNIT));
+    let plat = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(plat.tier, Tier::Platinum);
+    assert!(plat.points >= PLATINUM_THRESHOLD);
+    let spend_to_below_plat = plat.points - (PLATINUM_THRESHOLD - 1);
+    let remaining_plat = s
+        .client
+        .redeem(&s.merchant, &s.customer, &spend_to_below_plat);
+    assert_eq!(remaining_plat, PLATINUM_THRESHOLD - 1);
+    let after_plat = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(after_plat.tier, Tier::Platinum);
+    assert_eq!(after_plat.to_next_tier, 0);
+}
+
+#[test]
+fn points_and_tier_expire_after_inactivity() {
+    let s = setup();
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(500 * UNIT));
+    assert_eq!(
+        s.client.get_account(&s.merchant, &s.customer).tier,
+        Tier::Gold
+    );
+
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_EXPIRY_PERIOD);
+
+    let expired = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(expired.points, 0);
+    assert_eq!(expired.lifetime, 0);
+    assert_eq!(expired.tier, Tier::Bronze);
+    assert_eq!(expired.to_next_tier, SILVER_THRESHOLD);
+
+    // Expired points cannot be redeemed.
+    assert_eq!(
+        s.client.try_redeem(&s.merchant, &s.customer, &1),
+        Err(Ok(LoyaltyError::InsufficientPoints))
+    );
+
+    // The next purchase starts from Bronze and stores a fresh clock.
+    let earned = s
+        .client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &(10 * UNIT));
+    assert_eq!(earned, 100);
+    let after = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(after.points, 100);
+    assert_eq!(after.lifetime, 100);
+    assert_eq!(after.tier, Tier::Bronze);
+}
+
+#[test]
+fn activity_extends_the_expiry_clock() {
+    let s = setup();
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
+
+    let almost_due = DEFAULT_EXPIRY_PERIOD - 10;
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp = almost_due);
+    assert_eq!(s.client.redeem(&s.merchant, &s.customer, &1), 9);
+
+    // One second before a full period after the redemption: still alive.
+    s.env.ledger().with_mut(|l| {
+        l.timestamp = almost_due + DEFAULT_EXPIRY_PERIOD - 1;
+    });
+    assert_eq!(s.client.get_account(&s.merchant, &s.customer).points, 9);
+
+    // Exactly one period after the redemption: expired.
+    s.env.ledger().with_mut(|l| {
+        l.timestamp = almost_due + DEFAULT_EXPIRY_PERIOD;
+    });
+    let expired = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(expired.points, 0);
+    assert_eq!(expired.lifetime, 0);
+}
+
+#[test]
+fn expiry_period_is_configurable_and_can_be_disabled() {
+    let s = setup();
+    assert_eq!(s.client.expiry_period(), DEFAULT_EXPIRY_PERIOD);
+
+    s.client.set_expiry_period(&1_000);
+    assert_eq!(s.client.expiry_period(), 1_000);
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
+
+    s.env.ledger().with_mut(|l| l.timestamp += 999);
+    assert_eq!(s.client.get_account(&s.merchant, &s.customer).points, 10);
+    s.env.ledger().with_mut(|l| l.timestamp += 1);
+    assert_eq!(s.client.get_account(&s.merchant, &s.customer).points, 0);
+
+    // Zero disables expiry entirely.
+    s.client
+        .accrue(&s.merchant, &s.merchant, &s.customer, &UNIT);
+    s.client.set_expiry_period(&0);
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_EXPIRY_PERIOD * 10);
+    let view = s.client.get_account(&s.merchant, &s.customer);
+    assert_eq!(view.points, 10);
+    assert_eq!(view.lifetime, 10);
 }

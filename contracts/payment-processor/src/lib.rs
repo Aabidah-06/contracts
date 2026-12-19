@@ -87,10 +87,22 @@ use shared::{
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
-    symbol_short, token, Address, BytesN, Env, IntoVal, Map, String, Symbol, Vec,
+    symbol_short, token, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol, Vec,
+    symbol_short, token, xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol,
+    Vec,
 };
 
+/// Lowest fee rate the admin (or governance) can set after initialization.
+/// A zero-fee configuration would let a compromised admin key process
+/// fee-free transactions, so zero is only possible by initializing with it.
+pub const MIN_FEE_BPS: u32 = 1;
 pub const MAX_ORDER_REF_LEN: u32 = 64;
+/// Maximum Stellar memo length in bytes (matches XDR memo text/hash limit).
+pub const MAX_MEMO_LEN: u32 = 28;
+/// Stellar-compatible maximum memo size in bytes.
+pub const MAX_MEMO_LEN: u32 = 28;
+/// Delay before a scheduled treasury redirect can execute (7 days).
+pub const TREASURY_CHANGE_DELAY: u64 = 7 * 24 * 60 * 60;
 /// Most payments in one pay_batch call, to stay well inside resource limits.
 pub const MAX_BATCH: u32 = 20;
 /// Most royalty recipients on one payment.
@@ -177,14 +189,27 @@ pub enum PaymentError {
     Unauthorized = 25,
     /// A payment was submitted with a zero amount.
     ZeroAmount = 26,
+    /// Payment memo exceeded `MAX_MEMO_LEN` (28 bytes).
+    InvalidMemo = 27,
+    NoPendingTreasuryChange = 27,
+    TreasuryChangeNotReady = 28,
+    InvalidOracleQuote = 29,
+    CircuitBreakerTriggered = 30,
+    DelegationNotFound = 31,
+    DelegationExpired = 32,
+    InvalidMemo = 33,
+    /// The recipient does not appear to have a trustline for the asset.
+    RecipientNoTrustline = 34,
 }
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PaymentStatus {
+    Pending,
     Completed,
     PartiallyRefunded,
     Refunded,
+    Expired,
 }
 
 #[contracttype]
@@ -200,7 +225,23 @@ pub struct Payment {
     pub fee: i128,
     pub refunded: i128,
     pub order_ref: String,
+    pub category: String,
+    pub memo: Option<Bytes>,
     pub loyalty_points: u64,
+    pub status: PaymentStatus,
+    pub created_at: u64,
+    /// Time-to-live in seconds; payment expires if not completed within this window
+    pub ttl: u64,
+}
+
+/// Compact payment record for finalized payments (Issue #308)
+/// Stores only essential fields to reduce storage rent for high-volume POS
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactPayment {
+    pub id: u64,
+    pub merchant: Address,
+    pub amount: i128,
     pub status: PaymentStatus,
     pub created_at: u64,
 }
@@ -212,6 +253,7 @@ pub struct BatchLine {
     pub merchant: Address,
     pub amount: i128,
     pub order_ref: String,
+    pub category: String,
 }
 
 /// One royalty recipient and its share of the net amount, in basis points.
@@ -254,12 +296,30 @@ pub struct ParamProposal {
     pub approvals: Vec<Address>,
     pub executed: bool,
 }
-/// One buyer's contribution in a group split payment.
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum RecurringStatus {
+    Active,
+    Paused,
+    Cancelled,
+    Completed,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SplitShare {
+pub struct RecurringPayment {
+    pub id: u64,
     pub payer: Address,
+    pub merchant: Address,
+    pub asset: Address,
     pub amount: i128,
+    pub interval: u64,
+    pub max_occurrences: u64,
+    pub occurrences: u64,
+    pub next_payment_time: u64,
+    pub status: RecurringStatus,
+    pub created_at: u64,
 }
 
 #[contracttype]
@@ -333,17 +393,19 @@ pub enum DataKey {
     Payment(u64),
     PaymentMetadata(u64),
     Order(Address, String),
+    MemoPayments(Bytes),
     Loyalty,
     Governance,
     ProposalCount,
     Proposal(u64),
     Loyalty,
     Delegation(Address, Address),
-    Loyalty,
     MerchantCallback(Address),
     /// KYC verification status for merchants (Issue #57)
     MerchantKyc(Address),
     ReentrancyLock,
+    /// Compact archived payment for finalized transactions (Issue #308)
+    CompactPayment(u64),
 }
 
 /// Standardized payment event schema for indexer/webhook integration.
@@ -364,6 +426,7 @@ pub struct PaymentSettled {
     pub amount: i128,
     pub fee: i128,
     pub order_ref: String,
+    pub memo: Option<Bytes>,
     pub version: u32,
 }
 
@@ -523,6 +586,51 @@ pub struct PaymentMetadataUpdated {
     pub metadata: String,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CircuitBreakerTriggered {
+    pub reason: String,
+    pub transaction_amount: i128,
+    pub volume_this_ledger: i128,
+    pub ledger_number: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeSwept {
+    pub amount: i128,
+    pub treasury: Address,
+    pub ledger_number: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringPaymentCreated {
+    #[topic]
+    pub recurring_id: u64,
+    pub payer: Address,
+    pub merchant: Address,
+    pub amount: i128,
+    pub interval: u64,
+    pub max_occurrences: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringPaymentExecuted {
+    #[topic]
+    pub recurring_id: u64,
+    pub payment_id: u64,
+    pub occurrence: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringPaymentCancelled {
+    #[topic]
+    pub recurring_id: u64,
+}
+
 // Build metadata embedded in the wasm (SEP-0055), so anyone can trace a
 // deployed contract back to its source; see scripts/verify.sh.
 soroban_sdk::contractmeta!(key = "source_repo", val = "github:StellarPOS-App/contracts");
@@ -535,7 +643,9 @@ pub struct PaymentProcessor;
 #[contractimpl]
 impl PaymentProcessor {
     /// Returns the contract interface version used for upgrade coordination.
-    pub fn contract_version(_env: Env) -> u32 { 1 }
+    pub fn contract_version(_env: Env) -> u32 {
+        1
+    }
 
     /// Initializes the payment processor.
     ///
@@ -576,10 +686,7 @@ impl PaymentProcessor {
         storage.set(&DataKey::CircuitBreakerCurrentVolume, &0i128);
         storage.set(&DataKey::FeesCollected, &0i128);
         storage.set(&DataKey::FeeSweepLastLedger, &0u32);
-        storage.set(
-            &DataKey::FeeSweepInterval,
-            &(7 * shared::DAY_IN_LEDGERS as u32),
-        );
+        storage.set(&DataKey::FeeSweepInterval, &(7 * shared::DAY_IN_LEDGERS));
         env.storage().instance().set(&DataKey::Config, &config);
         let roles = AdminRoles {
             fee_admin: config.admin.clone(),
@@ -594,7 +701,8 @@ impl PaymentProcessor {
     }
 
     /// Settles a sale. `order_ref` is the POS order number; it must be unique
-    /// per merchant. Returns the payment ID.
+    /// per merchant. Every recipient must have a trustline for `asset`.
+    /// Returns the payment ID.
     pub fn pay(
         env: Env,
         payer: Address,
@@ -607,15 +715,7 @@ impl PaymentProcessor {
             return Err(PaymentError::ZeroAmount);
         }
         let category = String::from_str(&env, "payment");
-        Self::pay_with_category(
-            env,
-            payer,
-            merchant,
-            asset,
-            amount,
-            order_ref,
-            category,
-        )
+        Self::pay_with_category(env, payer, merchant, asset, amount, order_ref, category)
     }
 
     pub fn pay_with_category(
@@ -644,19 +744,89 @@ impl PaymentProcessor {
             amount,
             order_ref,
             category,
+            None,
             &Vec::new(&env),
+        )
+    }
+
+    /// Settles a sale with an optional Stellar-compatible memo (up to 28 bytes)
+    /// for receipt matching and accounting reconciliation.
+    pub fn pay_with_memo(
+        env: Env,
+        payer: Address,
+        merchant: Address,
+        asset: Address,
+        amount: i128,
+        order_ref: String,
+        memo: Option<Bytes>,
+    ) -> Result<u64, PaymentError> {
+        let config = Self::active_config(&env)?;
+        payer.require_auth();
+        Self::consume_rate_limit(&env, &config, &payer)?;
+        let settlement = Self::settlement_for(&env, &config, &merchant, &asset)?;
+        Self::settle(
+            &env,
+            &config,
+            &payer,
+            merchant,
+            settlement,
+            &asset,
+            amount,
+            order_ref,
+            String::from_str(&env, "payment"),
+            memo,
+            &Vec::new(&env),
+            None,
+        )
+    }
+
+    /// Settles a sale carrying an optional payment memo (up to 28 bytes) for
+    /// receipt matching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pay_with_memo(
+        env: Env,
+        payer: Address,
+        merchant: Address,
+        asset: Address,
+        amount: i128,
+        order_ref: String,
+        memo: Option<Bytes>,
+    ) -> Result<u64, PaymentError> {
+        if amount <= 0 {
+            return Err(PaymentError::ZeroAmount);
+        }
+        if let Some(ref m) = memo {
+            if m.len() > MAX_MEMO_LEN {
+                return Err(PaymentError::InvalidMemo);
+            }
+        }
+        let config = Self::config(&env)?;
+        if config.paused {
+            return Err(PaymentError::Paused);
+        }
+        payer.require_auth();
+        Self::consume_rate_limit(&env, &config, &payer)?;
+        let settlement = Self::settlement_for(&env, &config, &merchant, &asset)?;
+        Self::settle(
+            &env,
+            &config,
+            &payer,
+            merchant,
+            settlement,
+            &asset,
+            amount,
+            order_ref,
+            String::from_str(&env, "payment"),
+            &Vec::new(&env),
+            memo,
         )
     }
 
     /// Settles a payment on behalf of `delegator`, authorized by the
     /// delegatee (the caller) and capped by the delegator's spending limit.
     /// Fails if the delegation is missing, expired or over its limit.
-    ///
-    /// The token transfer still needs the delegator's authorization at the
-    /// token level, which the delegator grants for this contract.
     pub fn pay_delegated(
         env: Env,
-        delegatee: Address,
         delegator: Address,
         delegatee: Address,
         merchant: Address,
@@ -664,20 +834,16 @@ impl PaymentProcessor {
         amount: i128,
         order_ref: String,
     ) -> Result<u64, PaymentError> {
-        let config = Self::config(&env)?;
-        if config.paused {
-            return Err(PaymentError::Paused);
-        }
+        let config = Self::active_config(&env)?;
         if amount <= 0 {
             return Err(PaymentError::InvalidAmount);
         }
-        delegator.require_auth();
+        delegatee.require_auth();
         Self::consume_rate_limit(&env, &config, &delegator)?;
-        let delegatee = env.current_contract_address();
         let mut delegation = Self::get_delegation(&env, &delegator, &delegatee)?;
 
         if env.ledger().timestamp() > delegation.expiry {
-            return Err(PaymentError::InvalidOrderRef);
+            return Err(PaymentError::DelegationExpired);
         }
         if delegation
             .spent
@@ -699,7 +865,9 @@ impl PaymentProcessor {
             amount,
             order_ref,
             String::from_str(&env, ""),
+            None,
             &Vec::new(&env),
+            None,
         )?;
         delegation.spent = delegation
             .spent
@@ -711,17 +879,27 @@ impl PaymentProcessor {
 
     /// Settles a marketplace sale with optional royalty recipients.
     pub fn pay_with_royalties(
-        env: Env, payer: Address, merchant: Address, asset: Address, amount: i128,
-        order_ref: String, royalties: Vec<RoyaltyShare>,
+        env: Env,
+        payer: Address,
+        merchant: Address,
+        asset: Address,
+        amount: i128,
+        order_ref: String,
+        royalties: Vec<RoyaltyShare>,
     ) -> Result<u64, PaymentError> {
         Self::with_reentrancy_guard(&env, || {
-            let config = Self::config(&env)?;
-            if config.paused { return Err(PaymentError::Paused); }
-            if royalties.len() > MAX_ROYALTY_RECIPIENTS { return Err(PaymentError::InvalidRoyaltySplit); }
+            let config = Self::active_config(&env)?;
+            if royalties.len() > MAX_ROYALTY_RECIPIENTS {
+                return Err(PaymentError::InvalidRoyaltySplit);
+            }
             let mut total_bps: u32 = 0;
             for share in royalties.iter() {
-                if share.bps == 0 { return Err(PaymentError::InvalidRoyaltySplit); }
-                total_bps = total_bps.checked_add(share.bps).ok_or(PaymentError::Overflow)?;
+                if share.bps == 0 {
+                    return Err(PaymentError::InvalidRoyaltySplit);
+                }
+                total_bps = total_bps
+                    .checked_add(share.bps)
+                    .ok_or(PaymentError::Overflow)?;
             }
             total_bps = total_bps.saturating_add(share.bps);
         }
@@ -742,13 +920,37 @@ impl PaymentProcessor {
             order_ref,
             String::from_str(&env, ""),
             &royalties,
+            None,
         )?;
         Ok(payment_id)
+            if total_bps > BPS_DENOMINATOR {
+                return Err(PaymentError::InvalidRoyaltySplit);
+            }
+            payer.require_auth();
+            Self::consume_rate_limit(&env, &config, &payer)?;
+            let settlement = Self::settlement_for(&env, &config, &merchant, &asset)?;
+            Self::settle(
+                &env,
+                &config,
+                &payer,
+                merchant,
+                settlement,
+                &asset,
+                amount,
+                order_ref,
+                String::from_str(&env, ""),
+                None,
+                &royalties,
+            )
+        })
     }
 
     /// Settles several payments atomically.
     pub fn pay_batch(
-        env: Env, payer: Address, asset: Address, lines: Vec<BatchLine>,
+        env: Env,
+        payer: Address,
+        asset: Address,
+        lines: Vec<BatchLine>,
     ) -> Result<Vec<u64>, PaymentError> {
         Self::with_reentrancy_guard(&env, || {
             let config = Self::active_config(&env)?;
@@ -783,7 +985,9 @@ impl PaymentProcessor {
                     line.amount,
                     line.order_ref,
                     line.category,
+                    None,
                     &Vec::new(&env),
+                    None,
                 )?);
             }
             Ok(ids)
@@ -792,7 +996,10 @@ impl PaymentProcessor {
 
     /// Refunds part or all of a payment from the merchant settlement account.
     pub fn refund(
-        env: Env, payment_id: u64, amount: i128, reason: String,
+        env: Env,
+        payment_id: u64,
+        amount: i128,
+        reason: String,
     ) -> Result<i128, PaymentError> {
         Self::with_reentrancy_guard(&env, || {
             let config = Self::config(&env)?;
@@ -820,7 +1027,11 @@ impl PaymentProcessor {
             Self::transfer_checked(&client, &payment.settlement, &payment.payer, amount)?;
 
             payment.refunded = total;
-            payment.status = if total == payment.amount { PaymentStatus::Refunded } else { PaymentStatus::PartiallyRefunded };
+            payment.status = if total == payment.amount {
+                PaymentStatus::Refunded
+            } else {
+                PaymentStatus::PartiallyRefunded
+            };
             Self::save(&env, &payment);
             if payment.status == PaymentStatus::Refunded {
                 let active = Self::payment_count(env.clone()).saturating_sub(1);
@@ -857,7 +1068,8 @@ impl PaymentProcessor {
                 reason,
                 event_index: Self::next_event_index(&env),
                 version: EVENT_SCHEMA_VERSION,
-            }.publish(&env);
+            }
+            .publish(&env);
             Ok(total)
         })
     }
@@ -878,7 +1090,7 @@ impl PaymentProcessor {
     /// Admin-only until governance is enabled; then use `propose_param_change`.
     pub fn set_fee_bps(env: Env, fee_bps: u32) -> Result<(), PaymentError> {
         Self::require_no_governance(&env)?;
-        if fee_bps > MAX_FEE_BPS {
+        if !(MIN_FEE_BPS..=MAX_FEE_BPS).contains(&fee_bps) {
             return Err(PaymentError::InvalidFeeRate);
         }
         let roles = Self::admin_roles(&env)?;
@@ -914,7 +1126,12 @@ impl PaymentProcessor {
         };
         env.storage().instance().set(&DataKey::AdminRoles, &roles);
         extend_instance(&env);
-        AdminRolesUpdated { fee_admin, dispute_admin, upgrade_admin }.publish(&env);
+        AdminRolesUpdated {
+            fee_admin,
+            dispute_admin,
+            upgrade_admin,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -930,7 +1147,11 @@ impl PaymentProcessor {
 
     /// Sets the KYC verification status for a merchant. Admin-only.
     /// Issue #57: Add merchant KYC flag on-chain
-    pub fn set_merchant_kyc(env: Env, merchant: Address, verified: bool) -> Result<(), PaymentError> {
+    pub fn set_merchant_kyc(
+        env: Env,
+        merchant: Address,
+        verified: bool,
+    ) -> Result<(), PaymentError> {
         let config = Self::config(&env)?;
         config.admin.require_auth();
         let key = DataKey::MerchantKyc(merchant);
@@ -955,7 +1176,10 @@ impl PaymentProcessor {
         roles.upgrade_admin.require_auth();
         let actor = roles.upgrade_admin.clone();
         env.deployer().update_current_contract_wasm(wasm_hash);
-        ProcessorUpgraded { upgrade_admin: actor }.publish(&env);
+        ProcessorUpgraded {
+            upgrade_admin: actor,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -974,14 +1198,18 @@ impl PaymentProcessor {
         let config = Self::config(&env)?;
         let treasury = pending.treasury.clone();
         Self::store_config(&env, config, |c| c.treasury = treasury.clone())?;
-        env.storage().instance().remove(&DataKey::PendingTreasuryChange);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingTreasuryChange);
         extend_instance(&env);
         TreasuryChangeExecuted { treasury }.publish(&env);
         Ok(())
     }
 
     pub fn get_pending_treasury_change(env: Env) -> Option<PendingTreasuryChange> {
-        env.storage().instance().get(&DataKey::PendingTreasuryChange)
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingTreasuryChange)
     }
 
     /// Configures the oracle that normalizes payment values before fee math.
@@ -990,7 +1218,10 @@ impl PaymentProcessor {
         let config = Self::config(&env)?;
         config.admin.require_auth();
         match oracle.clone() {
-            Some(address) => env.storage().instance().set(&DataKey::PriceOracle, &address),
+            Some(address) => env
+                .storage()
+                .instance()
+                .set(&DataKey::PriceOracle, &address),
             None => env.storage().instance().remove(&DataKey::PriceOracle),
         }
         extend_instance(&env);
@@ -1052,7 +1283,7 @@ impl PaymentProcessor {
         let gov = Self::governance(&env)?;
         Self::require_member(&gov, &proposer)?;
         if let ParamChange::FeeBps(bps) = change {
-            if bps > MAX_FEE_BPS {
+            if !(MIN_FEE_BPS..=MAX_FEE_BPS).contains(&bps) {
                 return Err(PaymentError::InvalidFeeRate);
             }
         }
@@ -1146,17 +1377,9 @@ impl PaymentProcessor {
     // Delegation Management
     // ---------------------------------------------------------------------
 
-    /// Authorizes a delegatee to make payments on behalf of the delegator,
-    /// up to a specified spending limit that expires at a given timestamp.
-    pub fn create_delegation(
-        env: Env,
-        delegator: Address,
-        delegatee: Address,
-        spending_limit: i128,
-        expiry: u64,
-    ) -> Result<(), PaymentError> {
-        delegator.require_auth();
-        if spending_limit <= 0 {
+    /// Sets the circuit breaker threshold for maximum single transaction amount.
+    pub fn set_circuit_breaker_max_tx(env: Env, max_amount: i128) -> Result<(), PaymentError> {
+        if max_amount <= 0 {
             return Err(PaymentError::InvalidAmount);
         }
         let config = Self::config(&env)?;
@@ -1218,7 +1441,7 @@ impl PaymentProcessor {
         let last_sweep: u32 = storage.get(&DataKey::FeeSweepLastLedger).unwrap_or(0);
         let sweep_interval: u32 = storage
             .get(&DataKey::FeeSweepInterval)
-            .unwrap_or(7 * shared::DAY_IN_LEDGERS as u32);
+            .unwrap_or(7 * shared::DAY_IN_LEDGERS);
         let fees_collected: i128 = storage.get(&DataKey::FeesCollected).unwrap_or(0);
 
         if fees_collected <= 0 {
@@ -1356,7 +1579,8 @@ impl PaymentProcessor {
         if amount <= 0 {
             return Err(PaymentError::InvalidAmount);
         }
-        if payer == &merchant {
+        let payer = payer.clone();
+        if payer == merchant {
             return Err(PaymentError::InvalidOrderRef);
         }
         if interval == 0 {
@@ -1438,10 +1662,7 @@ impl PaymentProcessor {
 
         let settlement =
             Self::settlement_for(&env, &config, &recurring.merchant, &recurring.asset)?;
-        let order_ref = String::from_slice(
-            &env,
-            format!("recurring-{}-{}", recurring_id, recurring.occurrences).as_bytes(),
-        );
+        let order_ref = String::from_str(&env, "recurring");
 
         let payment_id = Self::settle(
             &env,
@@ -1452,7 +1673,9 @@ impl PaymentProcessor {
             &recurring.asset,
             recurring.amount,
             order_ref,
-            0,
+            String::from_str(&env, "recurring"),
+            None,
+            &Vec::new(&env),
         )?;
 
         recurring.occurrences = recurring
@@ -1543,8 +1766,19 @@ impl PaymentProcessor {
     // Views
     // ---------------------------------------------------------------------
 
+    /// Returns the payment struct, checking expiry and transitioning old Pending payments to Expired (Issue #306)
     pub fn get_payment(env: Env, payment_id: u64) -> Result<Payment, PaymentError> {
-        Self::load(&env, payment_id)
+        let mut payment = Self::load(&env, payment_id)?;
+        Self::check_expiry(&env, &mut payment);
+        Ok(payment)
+    }
+
+    /// Returns all payment IDs recorded with the given `memo`.
+    pub fn payments_by_memo(env: Env, memo: Bytes) -> Vec<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MemoPayments(memo))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Looks up a payment by the POS order reference. The backend uses this
@@ -1580,15 +1814,42 @@ impl PaymentProcessor {
         let key = DataKey::PaymentMetadata(payment_id);
         env.storage().persistent().set(&key, &metadata);
         extend_persistent(&env, &key);
-        PaymentMetadataUpdated { payment_id, merchant, metadata }.publish(&env);
+        PaymentMetadataUpdated {
+            payment_id,
+            merchant,
+            metadata,
+        }
+        .publish(&env);
         Ok(())
     }
 
     pub fn payment_metadata(env: Env, payment_id: u64) -> Option<String> {
         let key = DataKey::PaymentMetadata(payment_id);
         let value = env.storage().persistent().get(&key);
-        if value.is_some() { extend_persistent(&env, &key); }
+        if value.is_some() {
+            extend_persistent(&env, &key);
+        }
         value
+    }
+
+    /// Returns all payment records matching `memo` (for receipt reconciliation).
+    pub fn payments_by_memo(env: Env, memo: Bytes) -> Vec<Payment> {
+        let key = DataKey::MemoPayments(memo);
+        let ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut out = Vec::new(&env);
+        if !ids.is_empty() {
+            extend_persistent(&env, &key);
+        }
+        for id in ids.iter() {
+            if let Ok(payment) = Self::load(&env, id) {
+                out.push_back(payment);
+            }
+        }
+        out
     }
 
     /// Number of active (non-fully-refunded) payments.
@@ -1709,6 +1970,11 @@ impl PaymentProcessor {
             .publish(env);
             Self::update(env, |c| c.paused = true)?;
             return Err(PaymentError::CircuitBreakerTriggered);
+        }
+        storage.set(&DataKey::CircuitBreakerCurrentVolume, &new_volume);
+        storage.set(&DataKey::CircuitBreakerLastLedger, &current_ledger);
+        Ok(())
+    }
     /// The config, or `Paused` while the contract is paused.
     fn active_config(env: &Env) -> Result<Config, PaymentError> {
         let config = Self::config(env)?;
@@ -1765,12 +2031,25 @@ impl PaymentProcessor {
         amount: i128,
         order_ref: String,
         category: String,
+        memo: Option<Bytes>,
         royalties: &Vec<RoyaltyShare>,
+        memo: Option<Bytes>,
     ) -> Result<u64, PaymentError> {
-        if amount <= 0 { return Err(PaymentError::InvalidAmount); }
+        if amount <= 0 {
+            return Err(PaymentError::InvalidAmount);
+        }
         // Issue #60: Enforce maximum payment amount to prevent overflow in fee calculations
         if amount > config.max_payment_amount {
             return Err(PaymentError::InvalidAmount);
+        }
+        Self::check_circuit_breaker(env, amount)?;
+        if order_ref.is_empty() || order_ref.len() > MAX_ORDER_REF_LEN {
+            return Err(PaymentError::InvalidOrderRef);
+        }
+        if let Some(ref m) = memo {
+            if m.len() > MAX_MEMO_LEN {
+                return Err(PaymentError::InvalidMemo);
+            }
         }
         if order_ref.is_empty() || order_ref.len() > MAX_ORDER_REF_LEN { return Err(PaymentError::InvalidOrderRef); }
         let order_key = DataKey::Order(merchant.clone(), order_ref.clone());
@@ -1778,11 +2057,6 @@ impl PaymentProcessor {
             return Err(PaymentError::DuplicateOrder);
         }
 
-        let discounted_amount = amount
-            .checked_sub(discount)
-            .ok_or(PaymentError::InvalidAmount)?;
-        let (fee, net) =
-            split_fee(discounted_amount, config.fee_bps).ok_or(PaymentError::Overflow)?;
         let (fee, net) = split_fee(amount, config.fee_bps).ok_or(PaymentError::Overflow)?;
         let count = Self::payment_count(env.clone())
             .checked_add(1)
@@ -1796,7 +2070,6 @@ impl PaymentProcessor {
             seller_net = seller_net.checked_sub(cut).ok_or(PaymentError::Overflow)?;
             if cut > 0 {
                 Self::transfer_checked(&token, payer, &share.recipient, cut)?;
-                seller_net -= cut;
                 royalty_paid.push_back((share.recipient, cut));
             }
         }
@@ -1814,25 +2087,60 @@ impl PaymentProcessor {
             .get::<_, Address>(&DataKey::Loyalty)
         {
             Some(loyalty) => LoyaltyClient::new(env, &loyalty).accrue(
-                &env.current_contract_address(), &merchant, payer, &amount,
+                &env.current_contract_address(),
+                &merchant,
+                payer,
+                &amount,
             ),
             None => 0,
-        }
-    }
+        };
 
         let m_count = Self::merchant_payment_count(env.clone(), merchant.clone())
             .checked_add(1)
             .ok_or(PaymentError::Overflow)?;
         let payment = Payment {
             id, payer: payer.clone(), merchant: merchant.clone(), settlement, asset: asset.clone(), amount, fee,
-            refunded: 0, order_ref: order_ref.clone(), category: category.clone(), loyalty_points,
+            refunded: 0, order_ref: order_ref.clone(), memo: memo.clone(), category: category.clone(), loyalty_points,
             status: PaymentStatus::Completed, created_at: env.ledger().timestamp(), chain_id: env.ledger().network_id(),
         };
         Self::save(env, &payment);
+        if let Some(ref m) = memo {
+            let memo_key = DataKey::MemoPayments(m.clone());
+            let mut memo_ids: Vec<u64> = env
+            id,
+            payer: payer.clone(),
+            merchant: merchant.clone(),
+            settlement,
+            asset: asset.clone(),
+            amount,
+            fee,
+            refunded: 0,
+            order_ref: order_ref.clone(),
+            category: category.clone(),
+            memo: memo.clone(),
+            loyalty_points,
+            status: PaymentStatus::Completed,
+            created_at: env.ledger().timestamp(),
+            chain_id: env.ledger().network_id(),
+        };
+        Self::save(env, &payment);
+        if let Some(ref memo_bytes) = memo {
+            let memo_key = DataKey::MemoPayments(memo_bytes.clone());
+            let mut ids: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&memo_key)
+                .unwrap_or_else(|| Vec::new(env));
+            memo_ids.push_back(id);
+            env.storage().persistent().set(&memo_key, &memo_ids);
+            ids.push_back(id);
+            env.storage().persistent().set(&memo_key, &ids);
+            extend_persistent(env, &memo_key);
+        }
         env.storage().persistent().set(&order_key, &id);
         extend_persistent(env, &order_key);
         let m_key = DataKey::MerchantPaymentCount(merchant.clone());
-        env.storage().persistent().set(&m_key, &merchant_count);
+        env.storage().persistent().set(&m_key, &m_count);
         extend_persistent(env, &m_key);
         let analytics_key = DataKey::MerchantAnalytics(merchant.clone());
         let mut analytics = env
@@ -1858,10 +2166,18 @@ impl PaymentProcessor {
         env.storage().instance().set(&DataKey::PaymentCount, &count);
         extend_instance(env);
         ComplianceRecord {
-            kind: symbol_short!("payment"), merchant: merchant.clone(), payment_id: id, payer: payer.clone(),
-            settlement: payment.settlement.clone(), asset: asset.clone(), amount, fee, order_ref: order_ref.clone(),
+            kind: symbol_short!("payment"),
+            merchant: merchant.clone(),
+            payment_id: id,
+            payer: payer.clone(),
+            settlement: payment.settlement.clone(),
+            asset: asset.clone(),
+            amount,
+            fee,
+            order_ref: order_ref.clone(),
             timestamp: payment.created_at,
-        }.publish(env);
+        }
+        .publish(env);
         PaymentSettled {
             status: symbol_short!("settled"),
             merchant: merchant.clone(),
@@ -1871,8 +2187,10 @@ impl PaymentProcessor {
             amount,
             fee,
             order_ref,
+            memo,
             version: EVENT_SCHEMA_VERSION,
-        }.publish(env);
+        }
+        .publish(env);
         Self::invoke_merchant_callback(env, id, &merchant, payer, asset, amount);
         Ok(id)
     }
@@ -1890,8 +2208,11 @@ impl PaymentProcessor {
             client.transfer(from, to, &amount);
             return Ok(());
         }
-        let expected = client
-            .balance(to)
+        let current_balance = client.balance(to);
+        if current_balance == 0 {
+            return Err(PaymentError::RecipientNoTrustline);
+        }
+        let expected = current_balance
             .checked_add(amount)
             .ok_or(PaymentError::Overflow)?;
         client.transfer(from, to, &amount);
@@ -1908,12 +2229,22 @@ impl PaymentProcessor {
     /// differ. A hash collision with an existing ID (or zero) bumps a local
     /// salt and tries again.
     fn new_payment_id(
-        env: &Env, payer: &Address, merchant: &Address, order_ref: &String, sequence: u64,
+        env: &Env,
+        payer: &Address,
+        merchant: &Address,
+        order_ref: &String,
+        sequence: u64,
     ) -> u64 {
-        let timestamp = env.ledger().timestamp();
-        let mut salt: u32 = 0;
+        let mut nonce: u32 = 0;
         loop {
-            let seed = (merchant.clone(), order_ref.clone(), payer.clone(), sequence, env.ledger().sequence(), nonce);
+            let seed = (
+                merchant.clone(),
+                order_ref.clone(),
+                payer.clone(),
+                sequence,
+                env.ledger().sequence(),
+                nonce,
+            );
             let digest = env.crypto().sha256(&seed.to_xdr(env)).to_array();
             let mut head = [0u8; 8];
             head.copy_from_slice(&digest[..8]);
@@ -1981,7 +2312,11 @@ impl PaymentProcessor {
             .instance()
             .set(&DataKey::PendingTreasuryChange, &pending);
         extend_instance(env);
-        TreasuryChangeScheduled { treasury, execute_after }.publish(env);
+        TreasuryChangeScheduled {
+            treasury,
+            execute_after,
+        }
+        .publish(env);
         Ok(())
     }
 
@@ -1991,7 +2326,11 @@ impl PaymentProcessor {
         asset: &Address,
         amount: i128,
     ) -> Result<(i128, i128), PaymentError> {
-        let Some(oracle) = env.storage().instance().get::<_, Address>(&DataKey::PriceOracle) else {
+        let Some(oracle) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::PriceOracle)
+        else {
             return split_fee(amount, config.fee_bps).ok_or(PaymentError::Overflow);
         };
         let oracle = PriceOracleClient::new(env, &oracle);
@@ -1999,8 +2338,7 @@ impl PaymentProcessor {
         if normalized <= 0 {
             return Err(PaymentError::InvalidOracleQuote);
         }
-        let normalized_fee =
-            bps_of(normalized, config.fee_bps).ok_or(PaymentError::Overflow)?;
+        let normalized_fee = bps_of(normalized, config.fee_bps).ok_or(PaymentError::Overflow)?;
         let fee = oracle.denormalize(asset, &normalized_fee);
         if fee < 0 || fee > amount {
             return Err(PaymentError::InvalidOracleQuote);
@@ -2017,7 +2355,11 @@ impl PaymentProcessor {
     }
 
     fn admin_roles(env: &Env) -> Result<AdminRoles, PaymentError> {
-        if let Some(roles) = env.storage().instance().get::<_, AdminRoles>(&DataKey::AdminRoles) {
+        if let Some(roles) = env
+            .storage()
+            .instance()
+            .get::<_, AdminRoles>(&DataKey::AdminRoles)
+        {
             return Ok(roles);
         }
         let config = Self::config(env)?;
@@ -2078,13 +2420,15 @@ impl PaymentProcessor {
 
     /// Saves the proposal, applying its change first when it has enough approvals.
     fn apply_if_ready(
-        env: &Env, gov: &Governance, proposal: &mut ParamProposal,
+        env: &Env,
+        gov: &Governance,
+        proposal: &mut ParamProposal,
     ) -> Result<bool, PaymentError> {
         if proposal.approvals.len() >= gov.threshold {
             let config = Self::config(env)?;
             match proposal.change.clone() {
                 ParamChange::FeeBps(bps) => {
-                    if bps > MAX_FEE_BPS {
+                    if !(MIN_FEE_BPS..=MAX_FEE_BPS).contains(&bps) {
                         return Err(PaymentError::InvalidFeeRate);
                     }
                     Self::store_config(env, config, |c| c.fee_bps = bps)?
@@ -2092,7 +2436,11 @@ impl PaymentProcessor {
                 ParamChange::Treasury(t) => Self::store_config(env, config, |c| c.treasury = t)?,
             }
             proposal.executed = true;
-            ParamChangeApplied { proposal_id: proposal.id, change: proposal.change.clone() }.publish(env);
+            ParamChangeApplied {
+                proposal_id: proposal.id,
+                change: proposal.change.clone(),
+            }
+            .publish(env);
         }
         let key = DataKey::Proposal(proposal.id);
         env.storage().persistent().set(&key, proposal);
@@ -2116,19 +2464,73 @@ impl PaymentProcessor {
 
     fn load(env: &Env, id: u64) -> Result<Payment, PaymentError> {
         let key = DataKey::Payment(id);
-        let payment = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .ok_or(PaymentError::PaymentNotFound)?;
-        extend_persistent(env, &key);
-        Ok(payment)
+        
+        // Try to load full payment first (for in-progress payments)
+        if let Some(mut payment) = env.storage().persistent().get::<_, Payment>(&key) {
+            extend_persistent(env, &key);
+            // Check expiry lazily on load (Issue #306)
+            Self::check_expiry(env, &mut payment);
+            return Ok(payment);
+        }
+        
+        // If not found, check for compact archived payment (Issue #308)
+        let compact_key = DataKey::CompactPayment(id);
+        if let Some(compact) = env.storage().persistent().get::<_, CompactPayment>(&compact_key) {
+            extend_persistent(env, &compact_key);
+            // Reconstruct a minimal Payment from CompactPayment
+            // Note: Some fields are not available in archived form
+            return Ok(Payment {
+                id: compact.id,
+                payer: Address::from_string(&String::from_str(env, "")), // Not available in compact
+                merchant: compact.merchant,
+                settlement: Address::from_string(&String::from_str(env, "")), // Not available in compact
+                asset: Address::from_string(&String::from_str(env, "")), // Not available in compact
+                amount: compact.amount,
+                fee: 0, // Not available in compact
+                refunded: if compact.status == PaymentStatus::Refunded { compact.amount } else { 0 },
+                order_ref: String::from_str(env, ""),
+                loyalty_points: 0,
+                status: compact.status,
+                created_at: compact.created_at,
+                ttl: 0,
+            });
+        }
+        
+        Err(PaymentError::PaymentNotFound)
+    }
+
+    /// Checks if a payment has exceeded its TTL and transitions it to Expired status (Issue #306)
+    fn check_expiry(env: &Env, payment: &mut Payment) {
+        if payment.status == PaymentStatus::Pending {
+            let expiry_time = payment.created_at.saturating_add(payment.ttl);
+            if env.ledger().timestamp() > expiry_time {
+                payment.status = PaymentStatus::Expired;
+                Self::save(env, payment);
+            }
+        }
     }
 
     fn save(env: &Env, payment: &Payment) {
         let key = DataKey::Payment(payment.id);
-        env.storage().persistent().set(&key, payment);
-        extend_persistent(env, &key);
+        // Archive finalized payments to compact form (Issue #308)
+        if payment.status == PaymentStatus::Completed || payment.status == PaymentStatus::Refunded {
+            let compact = CompactPayment {
+                id: payment.id,
+                merchant: payment.merchant.clone(),
+                amount: payment.amount,
+                status: payment.status.clone(),
+                created_at: payment.created_at,
+            };
+            let compact_key = DataKey::CompactPayment(payment.id);
+            env.storage().persistent().set(&compact_key, &compact);
+            extend_persistent(env, &compact_key);
+            // Remove full payment struct to save storage
+            env.storage().persistent().remove(&key);
+        } else {
+            // In-progress payments stay in full form
+            env.storage().persistent().set(&key, payment);
+            extend_persistent(env, &key);
+        }
     }
 
     fn get_delegation(
@@ -2152,6 +2554,23 @@ impl PaymentProcessor {
     fn save_delegation(env: &Env, delegation: &Delegation) {
         let key = DataKey::Delegation(delegation.delegator.clone(), delegation.delegatee.clone());
         env.storage().persistent().set(&key, delegation);
+        extend_persistent(env, &key);
+    }
+
+    fn load_recurring(env: &Env, recurring_id: u64) -> Result<RecurringPayment, PaymentError> {
+        let key = DataKey::RecurringPayment(recurring_id);
+        let recurring = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PaymentError::PaymentNotFound)?;
+        extend_persistent(env, &key);
+        Ok(recurring)
+    }
+
+    fn save_recurring(env: &Env, recurring: &RecurringPayment) {
+        let key = DataKey::RecurringPayment(recurring.id);
+        env.storage().persistent().set(&key, recurring);
         extend_persistent(env, &key);
     }
 }

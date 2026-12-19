@@ -72,11 +72,13 @@ pub fn extend_persistent<K>(env: &Env, key: &K)
 where
     K: IntoVal<Env, Val>,
 {
-    let bump = PERSISTENT_BUMP.min(
-        env.ledger()
-            .max_live_until_ledger()
-            .saturating_sub(env.ledger().sequence()),
-    );
+    let bump = PERSISTENT_BUMP
+        .min(env.storage().max_ttl())
+        .min(
+            env.ledger()
+                .max_live_until_ledger()
+                .saturating_sub(env.ledger().sequence()),
+        );
     let threshold = PERSISTENT_THRESHOLD.min(bump.saturating_sub(DAY_IN_LEDGERS));
     env.storage().persistent().extend_ttl(key, threshold, bump);
 }

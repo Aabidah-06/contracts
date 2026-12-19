@@ -9,6 +9,7 @@ use soroban_sdk::{
 struct Setup<'a> {
     env: Env,
     client: MerchantRegistryClient<'a>,
+    admin: Address,
     owner: Address,
     settlement: Address,
     usdc: Address,
@@ -22,6 +23,7 @@ fn setup() -> Setup<'static> {
     let admin = Address::generate(&env);
     client.initialize(&admin);
     Setup {
+        admin,
         owner: Address::generate(&env),
         settlement: Address::generate(&env),
         usdc: Address::generate(&env),
@@ -414,8 +416,42 @@ fn suspend_and_reactivate_merchant_gates_operations_and_preserves_history() {
     );
 
     s.client.deregister(&s.owner);
+    assert!(!s.client.is_active_merchant(&s.owner));
     assert_eq!(
         s.client.try_reactivate_merchant(&s.owner),
         Err(Ok(RegistryError::InvalidStatusTransition))
+    );
+}
+
+#[test]
+fn admin_transfer_requires_successor_acceptance() {
+    let s = setup();
+    let new_admin = Address::generate(&s.env);
+    let impostor = Address::generate(&s.env);
+
+    assert_eq!(s.client.get_admin(), s.admin);
+    assert_eq!(s.client.get_pending_admin(), None);
+    assert_eq!(
+        s.client.try_accept_admin(&new_admin),
+        Err(Ok(RegistryError::NoPendingAdmin))
+    );
+
+    s.client.propose_admin(&new_admin);
+    assert_eq!(s.client.get_admin(), s.admin);
+    assert_eq!(s.client.get_pending_admin(), Some(new_admin.clone()));
+
+    // Only the named successor can complete the handover.
+    assert_eq!(
+        s.client.try_accept_admin(&impostor),
+        Err(Ok(RegistryError::NotPendingAdmin))
+    );
+    assert_eq!(s.client.get_admin(), s.admin);
+
+    s.client.accept_admin(&new_admin);
+    assert_eq!(s.client.get_admin(), new_admin);
+    assert_eq!(s.client.get_pending_admin(), None);
+    assert_eq!(
+        s.client.try_accept_admin(&new_admin),
+        Err(Ok(RegistryError::NoPendingAdmin))
     );
 }
