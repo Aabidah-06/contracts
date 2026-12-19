@@ -53,6 +53,8 @@ pub enum RegistryError {
     DuplicateAsset = 8,
     InvalidStatusTransition = 9,
     BatchTooLarge = 10,
+    NoPendingAdmin = 11,
+    NotPendingAdmin = 12,
 }
 
 #[contracttype]
@@ -83,6 +85,7 @@ pub struct Merchant {
 #[derive(Clone)]
 enum DataKey {
     Admin,
+    PendingAdmin,
     Paused,
     MerchantCount,
     Merchant(Address),
@@ -142,6 +145,21 @@ pub struct MerchantDeregistered {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PauseToggled {
     pub paused: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub current_admin: Address,
+    pub pending_admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferAccepted {
+    #[topic]
+    pub admin: Address,
 }
 
 #[contractevent]
@@ -422,11 +440,43 @@ impl MerchantRegistry {
         Self::set_paused(&env, false)
     }
 
-    pub fn transfer_admin(env: Env, new_admin: Address) -> Result<(), RegistryError> {
-        Self::admin(&env)?.require_auth();
+    /// Starts a two-step admin handover. The current admin names the
+    /// successor; nothing changes until the successor accepts, so a mistyped
+    /// address cannot lock the registry out of its admin role.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), RegistryError> {
+        let current_admin = Self::admin(&env)?;
+        current_admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        extend_instance(&env);
+        AdminTransferProposed {
+            current_admin,
+            pending_admin: new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Completes the handover. Only the address named by `propose_admin` can
+    /// accept, and only its signature moves the admin role.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), RegistryError> {
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(RegistryError::NoPendingAdmin)?;
+        if pending != new_admin {
+            return Err(RegistryError::NotPendingAdmin);
+        }
         new_admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
         extend_instance(&env);
+        AdminTransferAccepted {
+            admin: new_admin,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -444,6 +494,11 @@ impl MerchantRegistry {
             Self::load(&env, &owner).map(|m| m.status),
             Ok(MerchantStatus::Active)
         )
+    }
+
+    /// Explicitly named query for consumers that validate merchant status.
+    pub fn is_active_merchant(env: Env, owner: Address) -> bool {
+        Self::is_active(env, owner)
     }
 
     /// True when the merchant is active and lists `asset`.
@@ -489,6 +544,11 @@ impl MerchantRegistry {
 
     pub fn get_admin(env: Env) -> Result<Address, RegistryError> {
         Self::admin(&env)
+    }
+
+    /// Address named by `propose_admin` that has not accepted yet.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
     // ---------------------------------------------------------------------

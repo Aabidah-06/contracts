@@ -364,7 +364,7 @@ Point-of-sale terms used across the contracts and docs:
 | **Settlement** | Completing a sale on-chain: the fee goes to the treasury and the net goes to the settlement account, in one transaction. |
 | **Gross / net amount** | Gross is what the customer pays; net is what remains after the protocol fee. |
 | **Basis points (bps)** | Hundredths of a percent: 100 bps = 1%, 10,000 bps = 100%. Fees and splits are set in bps. |
-| **Protocol fee (`fee_bps`)** | The platform's cut of each sale, capped at 10% (`MAX_FEE_BPS`), paid to the treasury. |
+| **Protocol fee (`fee_bps`)** | The platform's cut of each sale, capped at 10% (`MAX_FEE_BPS`). After initialization `set_fee_bps` and governance enforce at least 1 bps (`MIN_FEE_BPS`). |
 | **Royalty split** | Extra recipients (artists, referrers) paid a bps share of the net amount on a marketplace sale; the seller gets the rest. |
 | **Quote** | A preview of the fee/net split for an amount, shown at checkout before paying. |
 | **Batch payment** | Several orders paid by one customer in one all-or-nothing transaction (`pay_batch`). |

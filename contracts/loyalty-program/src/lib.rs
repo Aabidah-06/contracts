@@ -7,7 +7,9 @@
 //!
 //! Tiers are automatic: a customer's tier is derived from the *lifetime*
 //! points they have earned with a merchant (redeeming never demotes them),
-//! and higher tiers earn at a multiplier.
+//! and higher tiers earn at a multiplier. Points and lifetime totals expire
+//! after a configurable period of inactivity (one year by default), which
+//! resets the balance and recalculates the tier from zero.
 //!
 //! | Tier     | Lifetime points | Earn multiplier |
 //! |----------|-----------------|-----------------|
@@ -24,6 +26,7 @@
 // Processors                  | Vec<Address>            | instance   | allowlist
 // Paused                      | bool                    | instance   |
 // Program(Address)            | Program                 | persistent |
+// ExpiryPeriod                | u64                     | instance   | seconds; 0 disables expiry
 // Account(Address, Address)   | Account                 | persistent | merchant, customer
 // FrozenAccount(Address, Address) | bool                | persistent | freeze flag
 //
@@ -44,6 +47,8 @@ pub const MAX_PROCESSORS: u32 = 5;
 pub const SILVER_THRESHOLD: u64 = 1_000;
 pub const GOLD_THRESHOLD: u64 = 5_000;
 pub const PLATINUM_THRESHOLD: u64 = 20_000;
+/// Default inactivity period before points and lifetime totals expire.
+pub const DEFAULT_EXPIRY_PERIOD: u64 = 365 * 24 * 60 * 60;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -64,6 +69,7 @@ pub enum LoyaltyError {
     AccountFrozen = 13,
     RewardNotFound = 14,
     RewardUnavailable = 15,
+    AccountNotFound = 16,
 }
 
 #[contracttype]
@@ -114,6 +120,10 @@ pub struct Program {
 pub struct Account {
     pub points: u64,
     pub lifetime: u64,
+    /// Timestamp of the last accrual, redemption or correction. `None` marks
+    /// a legacy record created before expiry existed; its clock starts on the
+    /// next activity.
+    pub last_activity: Option<u64>,
 }
 
 #[contracttype]
@@ -144,6 +154,7 @@ enum DataKey {
     Processor,
     Processors,
     Paused,
+    ExpiryPeriod,
     Program(Address),
     Account(Address, Address),
     FrozenAccount(Address, Address),
@@ -199,6 +210,12 @@ pub struct TierChanged {
     #[topic]
     pub customer: Address,
     pub tier: Tier,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiryPeriodChanged {
+    pub expiry_period: u64,
 }
 
 #[contractevent]
@@ -263,6 +280,9 @@ impl LoyaltyProgram {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Paused, &false);
+        env.storage()
+            .instance()
+            .set(&DataKey::ExpiryPeriod, &DEFAULT_EXPIRY_PERIOD);
         extend_instance(&env);
         Ok(())
     }
@@ -336,6 +356,23 @@ impl LoyaltyProgram {
         Self::admin(&env)?.require_auth();
         env.storage().instance().set(&DataKey::Paused, &false);
         Ok(())
+    }
+
+    /// Sets how long an account may be inactive before its points and tier
+    /// expire. Zero disables expiry.
+    pub fn set_expiry_period(env: Env, expiry_period: u64) -> Result<(), LoyaltyError> {
+        Self::admin(&env)?.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::ExpiryPeriod, &expiry_period);
+        extend_instance(&env);
+        ExpiryPeriodChanged { expiry_period }.publish(&env);
+        Ok(())
+    }
+
+    /// Current inactivity period before points expire.
+    pub fn expiry_period(env: Env) -> u64 {
+        Self::expiry_period_secs(&env)
     }
 
     // ---------------------------------------------------------------------
@@ -458,12 +495,34 @@ impl LoyaltyProgram {
             _ => return Ok(0),
         };
 
+        let now = env.ledger().timestamp();
         let key = DataKey::Account(merchant.clone(), customer.clone());
         let mut account: Account = env.storage().persistent().get(&key).unwrap_or_default();
+        let old_tier = Tier::for_lifetime(account.lifetime);
+        let expired = Self::is_expired(&env, &account);
+        if expired {
+            // Expired points and tier history are cleared before the new
+            // purchase is priced, so it earns at the Bronze rate.
+            account.points = 0;
+            account.lifetime = 0;
+        }
         let tier_before = Tier::for_lifetime(account.lifetime);
 
         let points = points_for(&program, tier_before, amount).ok_or(LoyaltyError::Overflow)?;
         if points == 0 {
+            if expired {
+                account.last_activity = Some(now);
+                env.storage().persistent().set(&key, &account);
+                extend_persistent(&env, &key);
+                if old_tier != tier_before {
+                    TierChanged {
+                        merchant,
+                        customer,
+                        tier: tier_before,
+                    }
+                    .publish(&env);
+                }
+            }
             return Ok(0);
         }
 
@@ -475,6 +534,7 @@ impl LoyaltyProgram {
             .lifetime
             .checked_add(points)
             .ok_or(LoyaltyError::Overflow)?;
+        account.last_activity = Some(now);
         env.storage().persistent().set(&key, &account);
         extend_persistent(&env, &key);
 
@@ -486,7 +546,7 @@ impl LoyaltyProgram {
             tier: tier_after,
         }
         .publish(&env);
-        if tier_after != tier_before {
+        if tier_after != old_tier {
             TierChanged {
                 merchant,
                 customer,
@@ -529,10 +589,11 @@ impl LoyaltyProgram {
             .persistent()
             .get(&key)
             .ok_or(LoyaltyError::InsufficientPoints)?;
-        if account.points < points {
+        if Self::is_expired(&env, &account) || account.points < points {
             return Err(LoyaltyError::InsufficientPoints);
         }
         account.points -= points;
+        account.last_activity = Some(env.ledger().timestamp());
         env.storage().persistent().set(&key, &account);
         extend_persistent(&env, &key);
 
@@ -567,6 +628,10 @@ impl LoyaltyProgram {
             .persistent()
             .get(&key)
             .ok_or(LoyaltyError::NotEnrolled)?;
+        if Self::is_expired(&env, &account) {
+            account.points = 0;
+            account.lifetime = 0;
+        }
         if delta < 0 {
             let deduction = delta.unsigned_abs();
             if deduction > account.points {
@@ -579,6 +644,7 @@ impl LoyaltyProgram {
                 .checked_add(delta as u64)
                 .ok_or(LoyaltyError::Overflow)?;
         }
+        account.last_activity = Some(env.ledger().timestamp());
         env.storage().persistent().set(&key, &account);
         extend_persistent(&env, &key);
         PointsCorrected {
@@ -613,25 +679,32 @@ impl LoyaltyProgram {
             return Err(LoyaltyError::AccountFrozen);
         }
 
+        let now = env.ledger().timestamp();
         let from_key = DataKey::Account(merchant.clone(), from.clone());
         let mut from_account: Account = env
             .storage()
             .persistent()
             .get(&from_key)
             .ok_or(LoyaltyError::InsufficientPoints)?;
-        if from_account.points < amount {
+        if Self::is_expired(&env, &from_account) || from_account.points < amount {
             return Err(LoyaltyError::InsufficientPoints);
         }
         from_account.points -= amount;
+        from_account.last_activity = Some(now);
         env.storage().persistent().set(&from_key, &from_account);
         extend_persistent(&env, &from_key);
 
         let to_key = DataKey::Account(merchant.clone(), to.clone());
         let mut to_account: Account = env.storage().persistent().get(&to_key).unwrap_or_default();
+        if Self::is_expired(&env, &to_account) {
+            to_account.points = 0;
+            to_account.lifetime = 0;
+        }
         to_account.points = to_account
             .points
             .checked_add(amount)
             .ok_or(LoyaltyError::Overflow)?;
+        to_account.last_activity = Some(now);
         env.storage().persistent().set(&to_key, &to_account);
         extend_persistent(&env, &to_key);
 
@@ -749,10 +822,11 @@ impl LoyaltyProgram {
             .persistent()
             .get(&account_key)
             .ok_or(LoyaltyError::InsufficientPoints)?;
-        if account.points < reward.points_cost {
+        if Self::is_expired(&env, &account) || account.points < reward.points_cost {
             return Err(LoyaltyError::InsufficientPoints);
         }
         account.points -= reward.points_cost;
+        account.last_activity = Some(env.ledger().timestamp());
         env.storage().persistent().set(&account_key, &account);
         extend_persistent(&env, &account_key);
 
@@ -780,12 +854,23 @@ impl LoyaltyProgram {
         Self::program(&env, &merchant)
     }
 
-    pub fn get_account(env: Env, merchant: Address, customer: Address) -> AccountView {
+    pub fn get_account(
+        env: Env,
+        merchant: Address,
+        customer: Address,
+    ) -> Result<AccountView, LoyaltyError> {
+        let key = DataKey::Account(merchant.clone(), customer.clone());
         let account: Account = env
             .storage()
             .persistent()
-            .get(&DataKey::Account(merchant, customer))
-            .unwrap_or_default();
+            .get(&key)
+            .ok_or(LoyaltyError::AccountNotFound)?;
+        extend_persistent(&env, &key);
+        let mut account = account;
+        if Self::is_expired(&env, &account) {
+            account.points = 0;
+            account.lifetime = 0;
+        }
         let tier = Tier::for_lifetime(account.lifetime);
         let next = match tier {
             Tier::Bronze => SILVER_THRESHOLD,
@@ -793,14 +878,14 @@ impl LoyaltyProgram {
             Tier::Gold => PLATINUM_THRESHOLD,
             Tier::Platinum => account.lifetime,
         };
-        AccountView {
+        Ok(AccountView {
             points: account.points,
             lifetime: account.lifetime,
             tier,
             // Saturate at zero: legacy records can legitimately contain more
             // lifetime points than the current tier threshold.
             to_next_tier: next.saturating_sub(account.lifetime),
-        }
+        })
     }
 
     /// Returns the contract interface version used for upgrade coordination.
@@ -814,13 +899,37 @@ impl LoyaltyProgram {
             Ok(p) if p.active && amount > 0 => p,
             _ => return 0,
         };
-        let tier = Self::get_account(env, merchant, customer).tier;
+        let tier = match Self::get_account(env, merchant, customer) {
+            Ok(view) => view.tier,
+            Err(_) => Tier::Bronze, // Default to Bronze for non-existent accounts
+        };
         points_for(&program, tier, amount).unwrap_or(0)
     }
 
     // ---------------------------------------------------------------------
     // Internals
     // ---------------------------------------------------------------------
+
+    fn expiry_period_secs(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ExpiryPeriod)
+            .unwrap_or(DEFAULT_EXPIRY_PERIOD)
+    }
+
+    /// True when the account's inactivity has reached the configured expiry
+    /// period. A legacy account with no recorded activity never expires until
+    /// its next activity starts the clock.
+    fn is_expired(env: &Env, account: &Account) -> bool {
+        let period = Self::expiry_period_secs(env);
+        if period == 0 {
+            return false;
+        }
+        match account.last_activity {
+            Some(last) => env.ledger().timestamp() >= last.saturating_add(period),
+            None => false,
+        }
+    }
 
     fn is_frozen(env: &Env, merchant: &Address, customer: &Address) -> bool {
         env.storage()

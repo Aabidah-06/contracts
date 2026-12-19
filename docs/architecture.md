@@ -121,6 +121,13 @@ costs a customer their tier. `redeem` needs signatures from both the
 customer, who consents to spending, and the merchant, who commits to
 honoring the discount.
 
+Points and lifetime totals expire after a configurable period of inactivity
+(`DEFAULT_EXPIRY_PERIOD`, one year; the admin can change it with
+`set_expiry_period`, and zero disables expiry). Expired accounts read as zero
+with a Bronze tier, and the next activity resets the stored balance and
+recalculates the tier. Accruals, redemptions, transfers and corrections all
+check expiry and refresh the activity clock.
+
 ## treasury
 
 Every change is a proposal:

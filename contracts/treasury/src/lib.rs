@@ -812,6 +812,16 @@ impl Treasury {
         token::Client::new(&env, &token_id).balance(&env.current_contract_address())
     }
 
+    /// Returns detailed balance information including pending withdrawals.
+    /// Returns (total_balance, available_balance) where available_balance
+    /// accounts for pending withdrawal proposals that have not yet been executed.
+    pub fn get_balance(env: Env, token_id: Address) -> (i128, i128) {
+        let total = token::Client::new(&env, &token_id).balance(&env.current_contract_address());
+        let pending = Self::calculate_pending_withdrawals(&env, &token_id);
+        let available = total.saturating_sub(pending);
+        (total, available)
+    }
+
     // ---------------------------------------------------------------------
     // Internals
     // ---------------------------------------------------------------------
@@ -913,6 +923,42 @@ impl Treasury {
         let key = DataKey::Proposal(proposal.id);
         env.storage().persistent().set(&key, proposal);
         extend_persistent(env, &key);
+    }
+
+    /// Calculates the sum of pending withdrawal amounts for a given token.
+    /// Scans open proposals and sums up Withdraw and EmergencyWithdraw actions
+    /// for the specified token that have not yet been executed.
+    fn calculate_pending_withdrawals(env: &Env, token_id: &Address) -> i128 {
+        let proposal_count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposalCount)
+            .unwrap_or(0);
+        
+        let mut pending: i128 = 0;
+        let now = env.ledger().timestamp();
+        
+        // Scan recent proposals (we limit to avoid unbounded iteration)
+        // In practice, proposals older than PROPOSAL_TTL_SECS are expired
+        let start_id = proposal_count.saturating_sub(100).max(1);
+        
+        for id in start_id..=proposal_count {
+            if let Ok(proposal) = Self::load(env, id) {
+                // Only count open proposals that haven't expired
+                if proposal.status == ProposalStatus::Open && proposal.expires_at > now {
+                    match &proposal.action {
+                        Action::Withdraw(token, _, amount) | Action::EmergencyWithdraw(token, _, amount)
+                            if *token == *token_id =>
+                        {
+                            pending = pending.saturating_add(*amount);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        
+        pending
     }
 }
 

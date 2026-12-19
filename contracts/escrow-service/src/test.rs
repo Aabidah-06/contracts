@@ -2,12 +2,35 @@ extern crate std;
 
 use super::*;
 use soroban_sdk::{
+    contract, contractimpl, contracttype,
     testutils::{Address as _, Ledger},
     token::StellarAssetClient,
-    Env,
+    Address, Env,
 };
 
 pub(crate) const DAY: u64 = 24 * 60 * 60;
+
+#[contracttype]
+enum RegistryKey {
+    Active,
+}
+
+#[contract]
+struct MerchantRegistryMock;
+
+#[contractimpl]
+impl MerchantRegistryMock {
+    pub fn init(env: Env, active: bool) {
+        env.storage().instance().set(&RegistryKey::Active, &active);
+    }
+
+    pub fn is_active_merchant(env: Env, _owner: Address) -> bool {
+        env.storage()
+            .instance()
+            .get(&RegistryKey::Active)
+            .unwrap_or(false)
+    }
+}
 
 pub(crate) struct Setup<'a> {
     pub env: Env,
@@ -68,6 +91,44 @@ fn create_moves_funds_into_escrow() {
     let e = s.client.get_escrow(&id);
     assert_eq!(e.status, EscrowStatus::Funded);
     assert_eq!(e.remaining(), 1_000);
+}
+
+#[test]
+fn create_checks_configured_merchant_registry() {
+    let s = setup();
+    let registry = s.env.register(MerchantRegistryMock, ());
+    MerchantRegistryMockClient::new(&s.env, &registry).init(&false);
+    s.client.set_registry(&registry);
+
+    let now = s.env.ledger().timestamp();
+    assert_eq!(
+        s.client.try_create(
+            &s.buyer,
+            &s.seller,
+            &s.arbiter,
+            &s.asset,
+            &1_000,
+            &(now + 3 * DAY),
+            &(2 * DAY),
+            &(now + 33 * DAY),
+        ),
+        Err(Ok(EscrowError::InactiveMerchant))
+    );
+
+    MerchantRegistryMockClient::new(&s.env, &registry).init(&true);
+    assert!(s
+        .client
+        .try_create(
+            &s.buyer,
+            &s.seller,
+            &s.arbiter,
+            &s.asset,
+            &1_000,
+            &(now + 3 * DAY),
+            &(2 * DAY),
+            &(now + 33 * DAY),
+        )
+        .is_ok());
 }
 
 #[test]
@@ -191,6 +252,50 @@ fn partial_release_cannot_exceed_remaining() {
 }
 
 #[test]
+fn partial_release_and_partial_refund_track_partially_released_status() {
+    let s = setup();
+    let now = s.env.ledger().timestamp();
+    let id = s.client.create(
+        &s.buyer,
+        &s.seller,
+        &s.arbiter,
+        &s.asset,
+        &1_000,
+        &(now + 3 * DAY),
+        &(2 * DAY),
+        &(now + 33 * DAY),
+    );
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp += MIN_ESCROW_LOCK_PERIOD);
+
+    // Partial release moves status to PartiallyReleased and updates remaining.
+    assert_eq!(s.client.partial_release(&id, &300), 700);
+    let mid = s.client.get_escrow(&id);
+    assert_eq!(mid.status, EscrowStatus::PartiallyReleased);
+    assert_eq!(mid.released, 300);
+    assert_eq!(mid.remaining(), 700);
+
+    // Partial release exceeding remaining fails.
+    assert_eq!(
+        s.client.try_partial_release(&id, &701),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+
+    // Seller partially refunds 200 to buyer for a returned item.
+    assert_eq!(s.client.partial_refund(&id, &200), 500);
+    let after_refund = s.client.get_escrow(&id);
+    assert_eq!(after_refund.status, EscrowStatus::PartiallyReleased);
+    assert_eq!(after_refund.refunded, 200);
+    assert_eq!(s.token.balance(&s.buyer), 9_200);
+
+    // Final release settles the remaining 500 to seller.
+    assert_eq!(s.client.partial_release(&id, &500), 0);
+    assert_eq!(s.client.get_escrow(&id).status, EscrowStatus::Released);
+    assert_eq!(s.token.balance(&s.seller), 800);
+}
+
+#[test]
 fn seller_claims_only_after_release_time() {
     let s = setup();
     let id = open(&s, 1_000);
@@ -249,6 +354,19 @@ fn creation_validation() {
             &s.arbiter,
             &s.asset,
             &0,
+            &(now + DAY),
+            &DAY,
+            &(now + 10 * DAY),
+        ),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+    assert_eq!(
+        c.try_create(
+            &s.buyer,
+            &s.seller,
+            &s.arbiter,
+            &s.asset,
+            &-1,
             &(now + DAY),
             &DAY,
             &(now + 10 * DAY),
@@ -366,6 +484,10 @@ fn pay_direct_validates_inputs_and_respects_pause() {
         Err(Ok(EscrowError::InvalidAmount))
     );
     assert_eq!(
+        s.client.try_pay_direct(&s.buyer, &s.seller, &s.asset, &-1),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+    assert_eq!(
         s.client.try_pay_direct(&s.buyer, &s.buyer, &s.asset, &100),
         Err(Ok(EscrowError::InvalidParties))
     );
@@ -397,12 +519,8 @@ fn lock_has_a_floor_and_is_snapshotted_at_funding() {
             &s.asset,
             &1_000,
             &(now + lock - 1),
- fix/emdevelopa-escrow-stream-processor
             &DAY,
             &(now + lock + 10 * DAY),
-
-            &DAY
- main
         ),
         Err(Ok(EscrowError::InvalidSchedule))
     );
@@ -415,10 +533,7 @@ fn lock_has_a_floor_and_is_snapshotted_at_funding() {
         &1_000,
         &(now + lock),
         &DAY,
- fix/emdevelopa-escrow-stream-processor
         &(now + lock + 10 * DAY),
-
-main
     );
     c.set_min_lock_period(&MIN_ESCROW_LOCK_PERIOD);
     s.env.ledger().with_mut(|l| l.timestamp += lock - 1);
@@ -448,10 +563,7 @@ fn each_escrow_pays_out_its_original_funding_asset() {
         &2_000,
         &(now + DAY),
         &DAY,
- fix/emdevelopa-escrow-stream-processor
         &(now + 10 * DAY),
-
- main
     );
     s.env
         .ledger()

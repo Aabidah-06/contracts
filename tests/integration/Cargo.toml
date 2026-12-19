@@ -1,0 +1,22 @@
+[package]
+name = "stellarpos-integration-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+merchant-registry = { workspace = true }
+loyalty-program = { workspace = true }
+payment-processor = { path = "../../contracts/payment-processor" }
+treasury = { path = "../../contracts/treasury" }
+escrow-service = { path = "../../contracts/escrow-service" }
+
+[[test]]
+name = "full_pos_lifecycle"
+path = "full_pos_lifecycle.rs"
+

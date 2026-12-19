@@ -11,6 +11,10 @@ use soroban_sdk::{
 
 const UNIT: i128 = 10_000_000;
 
+fn unit_for(token: &token::Client) -> i128 {
+    10_i128.pow(token.decimals() as u32)
+}
+
 struct Setup<'a> {
     env: Env,
     pp: PaymentProcessorClient<'a>,
@@ -35,7 +39,10 @@ fn setup(fee_bps: u32) -> Setup<'static> {
 
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     let asset = sac.address();
-    StellarAssetClient::new(&env, &asset).mint(&payer, &(1_000 * UNIT));
+    let token = token::Client::new(&env, &asset);
+    let unit = unit_for(&token);
+    assert_eq!(unit, UNIT, "test token decimals differ from test amounts");
+    StellarAssetClient::new(&env, &asset).mint(&payer, &(1_000 * unit));
 
     let registry_id = env.register(MerchantRegistry, ());
     let registry = MerchantRegistryClient::new(&env, &registry_id);
@@ -53,15 +60,15 @@ fn setup(fee_bps: u32) -> Setup<'static> {
     pp.initialize(&admin, &registry_id, &treasury, &fee_bps);
 
     Setup {
-        token: token::Client::new(&env, &asset),
+        env,
         pp,
         registry,
+        token,
         asset,
         treasury,
         merchant,
         settlement,
         payer,
-        env,
     }
 }
 
@@ -76,19 +83,19 @@ fn payment_splits_fee_to_treasury_and_net_to_settlement() {
         &s.payer,
         &s.merchant,
         &s.asset,
-        &(100 * UNIT),
+        &(100 * 10_000_000),
         &order(&s.env, "ORD-1001"),
     );
     assert_eq!(s.pp.payment_count(), 1);
 
-    assert_eq!(s.token.balance(&s.settlement), 975 * UNIT / 10);
-    assert_eq!(s.token.balance(&s.treasury), 25 * UNIT / 10);
-    assert_eq!(s.token.balance(&s.payer), 900 * UNIT);
+    assert_eq!(s.token.balance(&s.settlement), 975 * 10_000_000 / 10);
+    assert_eq!(s.token.balance(&s.treasury), 25 * 10_000_000 / 10);
+    assert_eq!(s.token.balance(&s.payer), 900 * 10_000_000);
     // The processor never custodies funds.
     assert_eq!(s.token.balance(&s.pp.address), 0);
 
     let p = s.pp.get_payment(&id);
-    assert_eq!(p.fee, 25 * UNIT / 10);
+    assert_eq!(p.fee, 25 * 10_000_000 / 10);
     assert_eq!(p.status, PaymentStatus::Completed);
     assert_eq!(
         s.pp.payment_for_order(&s.merchant, &order(&s.env, "ORD-1001"))
@@ -103,6 +110,40 @@ fn zero_fee_skips_treasury_transfer() {
     s.pp.pay(&s.payer, &s.merchant, &s.asset, &UNIT, &order(&s.env, "A"));
     assert_eq!(s.token.balance(&s.settlement), UNIT);
     assert_eq!(s.token.balance(&s.treasury), 0);
+}
+
+#[test]
+fn zero_fee_end_to_end_payment_quote_and_refund_leave_treasury_at_zero() {
+    let s = setup(0);
+    let amount = 250 * UNIT;
+    let (quoted_fee, quoted_net) = s.pp.quote(&amount);
+    assert_eq!(quoted_fee, 0);
+    assert_eq!(quoted_net, amount);
+
+    let id = s.pp.pay(
+        &s.payer,
+        &s.merchant,
+        &s.asset,
+        &amount,
+        &order(&s.env, "ZERO-E2E"),
+    );
+    let payment = s.pp.get_payment(&id);
+    assert_eq!(payment.fee, 0);
+    assert_eq!(payment.amount, amount);
+    assert_eq!(s.token.balance(&s.settlement), amount);
+    assert_eq!(s.token.balance(&s.treasury), 0);
+    assert_eq!(s.token.balance(&s.payer), 750 * UNIT);
+
+    let refunded = s.pp.refund(
+        &id,
+        &amount,
+        &String::from_str(&s.env, "full zero-fee refund"),
+    );
+    assert_eq!(refunded, amount);
+    assert_eq!(s.pp.get_payment(&id).status, PaymentStatus::Refunded);
+    assert_eq!(s.token.balance(&s.settlement), 0);
+    assert_eq!(s.token.balance(&s.treasury), 0);
+    assert_eq!(s.token.balance(&s.payer), 1_000 * UNIT);
 }
 
 #[test]
@@ -144,6 +185,68 @@ fn inactive_merchant_or_unlisted_asset_is_rejected() {
         s.pp.try_pay(&s.payer, &s.merchant, &other, &UNIT, &order(&s.env, "Y")),
         Err(Ok(PaymentError::MerchantNotAccepting))
     );
+}
+
+#[test]
+fn pay_with_memo_stores_memo_emits_event_and_queries_receipts() {
+    use soroban_sdk::Bytes;
+
+    let s = setup(100);
+    let memo = Bytes::from_slice(&s.env, b"POS-RCPT-2026-0001");
+    let too_long = Bytes::from_slice(&s.env, &[b'm'; MAX_MEMO_LEN as usize + 1]);
+
+    assert_eq!(
+        s.pp.try_pay_with_memo(
+            &s.payer,
+            &s.merchant,
+            &s.asset,
+            &(10 * UNIT),
+            &order(&s.env, "M-BAD"),
+            &Some(too_long),
+        ),
+        Err(Ok(PaymentError::InvalidMemo))
+    );
+
+    let id1 = s.pp.pay_with_memo(
+        &s.payer,
+        &s.merchant,
+        &s.asset,
+        &(10 * UNIT),
+        &order(&s.env, "M-1"),
+        &Some(memo.clone()),
+    );
+    let settled_event = PaymentSettled {
+        status: symbol_short!("settled"),
+        merchant: s.merchant.clone(),
+        payment_id: id1,
+        payer: s.payer.clone(),
+        asset: s.asset.clone(),
+        amount: 10 * UNIT,
+        fee: UNIT / 10,
+        order_ref: order(&s.env, "M-1"),
+        memo: Some(memo.clone()),
+        version: EVENT_SCHEMA_VERSION,
+    };
+    let emitted = s.env.events().all().filter_by_contract(&s.pp.address);
+    assert!(emitted
+        .events()
+        .contains(&settled_event.to_xdr(&s.env, &s.pp.address)));
+
+    let payment = s.pp.get_payment(&id1);
+    assert_eq!(payment.memo, Some(memo.clone()));
+
+    let id2 = s.pp.pay_with_memo(
+        &s.payer,
+        &s.merchant,
+        &s.asset,
+        &(20 * UNIT),
+        &order(&s.env, "M-2"),
+        &Some(memo.clone()),
+    );
+    let matched = s.pp.payments_by_memo(&memo);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched.get(0).unwrap().id, id1);
+    assert_eq!(matched.get(1).unwrap().id, id2);
 }
 
 #[test]
@@ -230,6 +333,17 @@ fn fee_rate_is_capped() {
         s.pp.try_set_fee_bps(&(MAX_FEE_BPS + 1)),
         Err(Ok(PaymentError::InvalidFeeRate))
     );
+    // Zero-fee bypass is rejected once the processor is live.
+    assert_eq!(
+        s.pp.try_set_fee_bps(&0),
+        Err(Ok(PaymentError::InvalidFeeRate))
+    );
+    assert_eq!(
+        s.pp.try_set_fee_bps(&(MIN_FEE_BPS - 1)),
+        Err(Ok(PaymentError::InvalidFeeRate))
+    );
+    s.pp.set_fee_bps(&MIN_FEE_BPS);
+    assert_eq!(s.pp.get_config().fee_bps, MIN_FEE_BPS);
     s.pp.set_fee_bps(&MAX_FEE_BPS);
     assert_eq!(s.pp.quote(&(100 * UNIT)), (10 * UNIT, 90 * UNIT));
 }
@@ -659,9 +773,6 @@ fn registered_merchant_payment_count_reads_zero_without_allocating_storage() {
     assert!(!s
         .env
         .as_contract(&s.pp.address, || { s.env.storage().persistent().has(&key) }));
- fix/edevlopa-escrow-allowance-loyalty-merchant
-
- fix/emdevelopa-escrow-stream-processor
 }
 
 mod fee_invariants {
