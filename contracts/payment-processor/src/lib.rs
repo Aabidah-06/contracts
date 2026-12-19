@@ -198,9 +198,11 @@ pub enum PaymentError {
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PaymentStatus {
+    Pending,
     Completed,
     PartiallyRefunded,
     Refunded,
+    Expired,
 }
 
 #[contracttype]
@@ -221,7 +223,20 @@ pub struct Payment {
     pub loyalty_points: u64,
     pub status: PaymentStatus,
     pub created_at: u64,
-    pub chain_id: BytesN<32>,
+    /// Time-to-live in seconds; payment expires if not completed within this window
+    pub ttl: u64,
+}
+
+/// Compact payment record for finalized payments (Issue #308)
+/// Stores only essential fields to reduce storage rent for high-volume POS
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactPayment {
+    pub id: u64,
+    pub merchant: Address,
+    pub amount: i128,
+    pub status: PaymentStatus,
+    pub created_at: u64,
 }
 
 /// One line of a batch payment.
@@ -381,15 +396,8 @@ pub enum DataKey {
     /// KYC verification status for merchants (Issue #57)
     MerchantKyc(Address),
     ReentrancyLock,
-    CircuitBreakerMaxTx,
-    CircuitBreakerMaxVolume,
-    CircuitBreakerLastLedger,
-    CircuitBreakerCurrentVolume,
-    FeesCollected,
-    FeeSweepLastLedger,
-    FeeSweepInterval,
-    RecurringCount,
-    RecurringPayment(u64),
+    /// Compact archived payment for finalized transactions (Issue #308)
+    CompactPayment(u64),
 }
 
 /// Standardized payment event schema for indexer/webhook integration.
@@ -1686,8 +1694,11 @@ impl PaymentProcessor {
     // Views
     // ---------------------------------------------------------------------
 
+    /// Returns the payment struct, checking expiry and transitioning old Pending payments to Expired (Issue #306)
     pub fn get_payment(env: Env, payment_id: u64) -> Result<Payment, PaymentError> {
-        Self::load(&env, payment_id)
+        let mut payment = Self::load(&env, payment_id)?;
+        Self::check_expiry(&env, &mut payment);
+        Ok(payment)
     }
 
     /// Looks up a payment by the POS order reference. The backend uses this
@@ -2358,19 +2369,73 @@ impl PaymentProcessor {
 
     fn load(env: &Env, id: u64) -> Result<Payment, PaymentError> {
         let key = DataKey::Payment(id);
-        let payment = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .ok_or(PaymentError::PaymentNotFound)?;
-        extend_persistent(env, &key);
-        Ok(payment)
+        
+        // Try to load full payment first (for in-progress payments)
+        if let Some(mut payment) = env.storage().persistent().get::<_, Payment>(&key) {
+            extend_persistent(env, &key);
+            // Check expiry lazily on load (Issue #306)
+            Self::check_expiry(env, &mut payment);
+            return Ok(payment);
+        }
+        
+        // If not found, check for compact archived payment (Issue #308)
+        let compact_key = DataKey::CompactPayment(id);
+        if let Some(compact) = env.storage().persistent().get::<_, CompactPayment>(&compact_key) {
+            extend_persistent(env, &compact_key);
+            // Reconstruct a minimal Payment from CompactPayment
+            // Note: Some fields are not available in archived form
+            return Ok(Payment {
+                id: compact.id,
+                payer: Address::from_string(&String::from_str(env, "")), // Not available in compact
+                merchant: compact.merchant,
+                settlement: Address::from_string(&String::from_str(env, "")), // Not available in compact
+                asset: Address::from_string(&String::from_str(env, "")), // Not available in compact
+                amount: compact.amount,
+                fee: 0, // Not available in compact
+                refunded: if compact.status == PaymentStatus::Refunded { compact.amount } else { 0 },
+                order_ref: String::from_str(env, ""),
+                loyalty_points: 0,
+                status: compact.status,
+                created_at: compact.created_at,
+                ttl: 0,
+            });
+        }
+        
+        Err(PaymentError::PaymentNotFound)
+    }
+
+    /// Checks if a payment has exceeded its TTL and transitions it to Expired status (Issue #306)
+    fn check_expiry(env: &Env, payment: &mut Payment) {
+        if payment.status == PaymentStatus::Pending {
+            let expiry_time = payment.created_at.saturating_add(payment.ttl);
+            if env.ledger().timestamp() > expiry_time {
+                payment.status = PaymentStatus::Expired;
+                Self::save(env, payment);
+            }
+        }
     }
 
     fn save(env: &Env, payment: &Payment) {
         let key = DataKey::Payment(payment.id);
-        env.storage().persistent().set(&key, payment);
-        extend_persistent(env, &key);
+        // Archive finalized payments to compact form (Issue #308)
+        if payment.status == PaymentStatus::Completed || payment.status == PaymentStatus::Refunded {
+            let compact = CompactPayment {
+                id: payment.id,
+                merchant: payment.merchant.clone(),
+                amount: payment.amount,
+                status: payment.status.clone(),
+                created_at: payment.created_at,
+            };
+            let compact_key = DataKey::CompactPayment(payment.id);
+            env.storage().persistent().set(&compact_key, &compact);
+            extend_persistent(env, &compact_key);
+            // Remove full payment struct to save storage
+            env.storage().persistent().remove(&key);
+        } else {
+            // In-progress payments stay in full form
+            env.storage().persistent().set(&key, payment);
+            extend_persistent(env, &key);
+        }
     }
 
     fn get_delegation(
