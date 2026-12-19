@@ -91,6 +91,10 @@ use soroban_sdk::{
     Vec,
 };
 
+/// Lowest fee rate the admin (or governance) can set after initialization.
+/// A zero-fee configuration would let a compromised admin key process
+/// fee-free transactions, so zero is only possible by initializing with it.
+pub const MIN_FEE_BPS: u32 = 1;
 pub const MAX_ORDER_REF_LEN: u32 = 64;
 /// Stellar-compatible maximum memo size in bytes.
 pub const MAX_MEMO_LEN: u32 = 28;
@@ -1010,7 +1014,7 @@ impl PaymentProcessor {
     /// Admin-only until governance is enabled; then use `propose_param_change`.
     pub fn set_fee_bps(env: Env, fee_bps: u32) -> Result<(), PaymentError> {
         Self::require_no_governance(&env)?;
-        if fee_bps > MAX_FEE_BPS {
+        if !(MIN_FEE_BPS..=MAX_FEE_BPS).contains(&fee_bps) {
             return Err(PaymentError::InvalidFeeRate);
         }
         let roles = Self::admin_roles(&env)?;
@@ -1203,7 +1207,7 @@ impl PaymentProcessor {
         let gov = Self::governance(&env)?;
         Self::require_member(&gov, &proposer)?;
         if let ParamChange::FeeBps(bps) = change {
-            if bps > MAX_FEE_BPS {
+            if !(MIN_FEE_BPS..=MAX_FEE_BPS).contains(&bps) {
                 return Err(PaymentError::InvalidFeeRate);
             }
         }
@@ -2325,7 +2329,7 @@ impl PaymentProcessor {
             let config = Self::config(env)?;
             match proposal.change.clone() {
                 ParamChange::FeeBps(bps) => {
-                    if bps > MAX_FEE_BPS {
+                    if !(MIN_FEE_BPS..=MAX_FEE_BPS).contains(&bps) {
                         return Err(PaymentError::InvalidFeeRate);
                     }
                     Self::store_config(env, config, |c| c.fee_bps = bps)?

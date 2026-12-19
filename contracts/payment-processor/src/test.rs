@@ -333,6 +333,17 @@ fn fee_rate_is_capped() {
         s.pp.try_set_fee_bps(&(MAX_FEE_BPS + 1)),
         Err(Ok(PaymentError::InvalidFeeRate))
     );
+    // Zero-fee bypass is rejected once the processor is live.
+    assert_eq!(
+        s.pp.try_set_fee_bps(&0),
+        Err(Ok(PaymentError::InvalidFeeRate))
+    );
+    assert_eq!(
+        s.pp.try_set_fee_bps(&(MIN_FEE_BPS - 1)),
+        Err(Ok(PaymentError::InvalidFeeRate))
+    );
+    s.pp.set_fee_bps(&MIN_FEE_BPS);
+    assert_eq!(s.pp.get_config().fee_bps, MIN_FEE_BPS);
     s.pp.set_fee_bps(&MAX_FEE_BPS);
     assert_eq!(s.pp.quote(&(100 * UNIT)), (10 * UNIT, 90 * UNIT));
 }
