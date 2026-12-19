@@ -68,7 +68,8 @@
 // InsurancePool(Address)           | i128            | persistent | per-asset reserve
 // MerchantEscrows(Address)         | Vec<u64>        | persistent |
 // MerchantArbitrationWindow(Address) | u64          | persistent | seconds
-// DisputeDeadlineLedger(u64)       | u32             | persistent |
+// DisputeDeadlineLedger(u64)       | u32             | persistent | legacy absolute ledger
+// DisputeOpenedAtLedger(u64)       | u32             | persistent | ledger when dispute opened
 // LockUntil(u64)                   | u64             | persistent | timestamp
 //
 // TTL: instance ~30d, persistent ~90d (shared::extend_*).
@@ -127,12 +128,15 @@ pub enum EscrowError {
     EscrowExpired = 19,
     UnsupportedSchemaVersion = 20,
     MerchantEscrowLimit = 21,
+    /// Token allowance has expired and cannot complete the transfer.
+    AllowanceExpired = 22,
 }
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EscrowStatus {
     Funded,
+    PartiallyReleased,
     Disputed,
     Released,
     Refunded,
@@ -230,6 +234,7 @@ pub(crate) enum DataKey {
     MerchantArbitrationWindow(Address),
     SchemaVersion,
     DisputeDeadlineLedger(u64),
+    DisputeOpenedAtLedger(u64),
     LockUntil(u64),
     MinLockPeriod,
     DisputeEvidence(u64),
@@ -522,9 +527,31 @@ impl EscrowService {
         let status = if amount == escrow.remaining() {
             EscrowStatus::Released
         } else {
-            EscrowStatus::Funded
+            EscrowStatus::PartiallyReleased
         };
         Self::payout(&env, &mut escrow, amount, 0, status);
+        Ok(escrow.remaining())
+    }
+
+    /// Alias for releasing a partial escrow amount to the seller while keeping
+    /// the remaining balance locked under `EscrowStatus::PartiallyReleased`.
+    pub fn partial_release(env: Env, escrow_id: u64, amount: i128) -> Result<i128, EscrowError> {
+        Self::release_partial(env, escrow_id, amount)
+    }
+
+    /// Seller refunds part of an open escrow to the buyer (e.g., partial item return).
+    pub fn partial_refund(env: Env, escrow_id: u64, amount: i128) -> Result<i128, EscrowError> {
+        let mut escrow = Self::funded(&env, escrow_id)?;
+        escrow.seller.require_auth();
+        if amount <= 0 || amount > escrow.remaining() {
+            return Err(EscrowError::InvalidAmount);
+        }
+        let status = if amount == escrow.remaining() {
+            EscrowStatus::Refunded
+        } else {
+            EscrowStatus::PartiallyReleased
+        };
+        Self::payout(&env, &mut escrow, 0, amount, status);
         Ok(escrow.remaining())
     }
 
@@ -640,7 +667,10 @@ impl EscrowService {
         let mut cancelled = 0;
         for id in ids.iter() {
             if let Ok(mut escrow) = Self::load(&env, id) {
-                if matches!(escrow.status, EscrowStatus::Funded | EscrowStatus::Disputed) {
+                if matches!(
+                    escrow.status,
+                    EscrowStatus::Funded | EscrowStatus::PartiallyReleased | EscrowStatus::Disputed
+                ) {
                     let amount = escrow.remaining();
                     Self::payout(&env, &mut escrow, 0, amount, EscrowStatus::Refunded);
                     cancelled += 1;
@@ -689,16 +719,15 @@ impl EscrowService {
             .checked_add(escrow.arbitration_window)
             .ok_or(EscrowError::Overflow)?
             .max(Self::lock_until(&env, &escrow));
-        let deadline_ledger = env
-            .ledger()
-            .sequence()
-            .checked_add(Self::seconds_to_ledgers(escrow.arbitration_window)?)
-            .ok_or(EscrowError::Overflow)?;
-        let deadline_key = DataKey::DisputeDeadlineLedger(id);
+        
+        // Store the ledger sequence when the dispute was opened
+        let opened_at_ledger = env.ledger().sequence();
+        let opened_key = DataKey::DisputeOpenedAtLedger(id);
         env.storage()
             .persistent()
-            .set(&deadline_key, &deadline_ledger);
-        extend_persistent(&env, &deadline_key);
+            .set(&opened_key, &opened_at_ledger);
+        extend_persistent(&env, &opened_key);
+        
         escrow.status = EscrowStatus::Disputed;
         escrow.dispute_id = Some(id);
         Self::save(&env, &escrow);
@@ -888,11 +917,25 @@ impl EscrowService {
     }
 
     fn dispute_deadline_passed(env: &Env, id: u64, dispute: &Dispute) -> Result<bool, EscrowError> {
-        let key = DataKey::DisputeDeadlineLedger(id);
-        if let Some(deadline_ledger) = env.storage().persistent().get::<_, u32>(&key) {
-            extend_persistent(env, &key);
+        let opened_key = DataKey::DisputeOpenedAtLedger(id);
+        if let Some(opened_at_ledger) = env.storage().persistent().get::<_, u32>(&opened_key) {
+            extend_persistent(env, &opened_key);
+            // Calculate deadline as opened_at_ledger + duration in ledgers
+            // Get the escrow to access arbitration_window
+            let escrow = Self::load(env, id)?;
+            let duration_ledgers = Self::seconds_to_ledgers(escrow.arbitration_window)?;
+            let deadline_ledger = opened_at_ledger
+                .checked_add(duration_ledgers)
+                .ok_or(EscrowError::Overflow)?;
             return Ok(env.ledger().sequence() > deadline_ledger);
         }
+        // Legacy fallback: check deadline_ledger if it exists
+        let legacy_key = DataKey::DisputeDeadlineLedger(id);
+        if let Some(deadline_ledger) = env.storage().persistent().get::<_, u32>(&legacy_key) {
+            extend_persistent(env, &legacy_key);
+            return Ok(env.ledger().sequence() > deadline_ledger);
+        }
+        // Final fallback: use timestamp-based deadline
         Ok(env.ledger().timestamp() > dispute.deadline)
     }
 
@@ -1025,6 +1068,14 @@ impl EscrowService {
     ) {
         let token = token::Client::new(env, &escrow.asset);
         let this = env.current_contract_address();
+        
+        // Verify contract has sufficient balance before attempting transfers
+        let required = to_seller.saturating_add(to_buyer);
+        let balance = token.balance(&this);
+        if balance < required {
+            panic!("Insufficient token balance for payout");
+        }
+        
         if to_seller > 0 {
             token.transfer(&this, &escrow.seller, &to_seller);
         }
@@ -1035,7 +1086,14 @@ impl EscrowService {
         escrow.refunded += to_buyer;
         escrow.status = status;
         Self::save(env, escrow);
+ fix/meloball9993-star-integration-loyalty-memo-escrow
+        if !matches!(
+            status,
+            EscrowStatus::Funded | EscrowStatus::PartiallyReleased
+        ) {
+
         if status != EscrowStatus::Funded {
+ main
             env.storage()
                 .persistent()
                 .remove(&DataKey::LockUntil(escrow.id));
@@ -1060,7 +1118,10 @@ impl EscrowService {
 
     fn funded(env: &Env, id: u64) -> Result<Escrow, EscrowError> {
         let escrow = Self::load(env, id)?;
-        if escrow.status != EscrowStatus::Funded {
+        if !matches!(
+            escrow.status,
+            EscrowStatus::Funded | EscrowStatus::PartiallyReleased
+        ) {
             return Err(EscrowError::InvalidStatus);
         }
         Ok(escrow)
