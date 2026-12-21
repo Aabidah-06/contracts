@@ -350,15 +350,7 @@ impl MerchantRegistry {
         env.storage()
             .persistent()
             .remove(&DataKey::Merchant(owner.clone()));
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MerchantCount)
-            .unwrap_or(1);
-        env.storage()
-            .instance()
-            .set(&DataKey::MerchantCount, &count.saturating_sub(1));
-        extend_instance(&env);
+        Self::decrement_merchant_count(&env);
         MerchantRejected { owner }.publish(&env);
         Ok(())
     }
@@ -628,6 +620,18 @@ impl MerchantRegistry {
             .ok_or(RegistryError::MerchantNotFound)?;
         extend_persistent(env, &key);
         Ok(merchant)
+    }
+
+    fn decrement_merchant_count(env: &Env) {
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MerchantCount)
+            .unwrap_or(1);
+        env.storage()
+            .instance()
+            .set(&DataKey::MerchantCount, &count.saturating_sub(1));
+        extend_instance(env);
     }
 
     fn save(env: &Env, merchant: &Merchant) {

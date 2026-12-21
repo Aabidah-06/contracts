@@ -86,6 +86,8 @@ use soroban_sdk::{
     Address, BytesN, Env, Vec,
 };
 
+/// Maximum number of fixed-size evidence hash references per dispute.
+/// Larger evidence payloads belong off-chain and should be submitted as a CID/hash.
 pub const MAX_EVIDENCE: u32 = 10;
 /// Maximum active/history escrow IDs retained for one merchant.
 pub const MAX_ESCROWS_PER_MERCHANT: u32 = 1_000;
