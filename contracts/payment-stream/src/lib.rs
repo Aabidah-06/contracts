@@ -382,7 +382,9 @@ impl PaymentStream {
         } else {
             env.ledger().timestamp()
         };
-        Ok(Self::streamed(stream, now)? - stream.withdrawn)
+        Self::streamed(stream, now)?
+            .checked_sub(stream.withdrawn)
+            .ok_or(StreamError::Overflow)
     }
 
     fn admin(env: &Env) -> Result<Address, StreamError> {

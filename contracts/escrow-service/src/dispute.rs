@@ -47,6 +47,8 @@ pub(crate) fn append_evidence(
 ) -> Result<u32, EscrowError> {
     let key = DataKey::DisputeEvidence(dispute_id);
     let mut record = load_evidence(env, dispute_id);
+    // Keep on-chain evidence to bounded hash references; larger documents belong
+    // off-chain (for example in IPFS).
     if record.items.len() >= MAX_EVIDENCE {
         return Err(EscrowError::TooMuchEvidence);
     }
